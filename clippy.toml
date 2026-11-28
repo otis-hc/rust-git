@@ -1,0 +1,1 @@
+doc-valid-idents = ["OpenPGP", "GnuPG", "RustCrypto", "SHA-1", "SHA-256", ".."]

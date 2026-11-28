@@ -1,0 +1,218 @@
+//! Objects: kinds, ids, and the commit, tree and tag formats.
+
+mod commit;
+mod identity;
+mod tag;
+mod tree;
+
+pub use commit::Commit;
+pub use identity::Identity;
+pub use tag::Tag;
+pub use tree::{TreeEntry, TreeMode, encode_tree, parse_tree};
+
+use tree::canonical;
+
+use std::cell::RefCell;
+
+use crate::{Error, ObjectFormat, Oid, Result};
+
+/// The four kinds of object.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ObjectKind {
+    /// A snapshot with its history and message.
+    Commit,
+    /// A directory listing.
+    Tree,
+    /// File content.
+    Blob,
+    /// An annotated tag.
+    Tag,
+}
+
+impl ObjectKind {
+    /// The name in object headers and `git cat-file -t`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Tree => "tree",
+            Self::Blob => "blob",
+            Self::Tag => "tag",
+        }
+    }
+
+    /// The kind [`name`](Self::name) spells.
+    #[must_use]
+    pub const fn from_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"commit" => Some(Self::Commit),
+            b"tree" => Some(Self::Tree),
+            b"blob" => Some(Self::Blob),
+            b"tag" => Some(Self::Tag),
+            _ => None,
+        }
+    }
+
+    /// The type number in pack entry headers.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Commit => 1,
+            Self::Tree => 2,
+            Self::Blob => 3,
+            Self::Tag => 4,
+        }
+    }
+
+    /// The kind with type number `code`.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Commit),
+            2 => Some(Self::Tree),
+            3 => Some(Self::Blob),
+            4 => Some(Self::Tag),
+            _ => None,
+        }
+    }
+}
+
+/// A whole object.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Object {
+    /// Its id.
+    pub oid: Oid,
+    /// Its kind.
+    pub kind: ObjectKind,
+    /// Its content, without the `<kind> <size>\0` header.
+    pub body: Vec<u8>,
+}
+
+impl Object {
+    /// Hashes `body` into an object of `format`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Collision`] for SHA-1 input crafted for a known collision attack.
+    pub fn new(format: ObjectFormat, kind: ObjectKind, body: Vec<u8>) -> Result<Self> {
+        Ok(Self {
+            oid: hash(format, kind, &body)?,
+            kind,
+            body,
+        })
+    }
+}
+
+/// The id of a `kind` object holding `body`.
+///
+/// ```
+/// use rust_git::object::{ObjectKind, hash};
+/// use rust_git::ObjectFormat;
+///
+/// let oid = hash(ObjectFormat::Sha1, ObjectKind::Blob, b"hello world\n")?;
+/// assert_eq!(oid.to_string(), "3b18e512dba79e4c8300dd08aeb37f8e728b8dad");
+/// # Ok::<_, rust_git::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// [`Error::Collision`] for SHA-1 input crafted for a known collision attack.
+pub fn hash(format: ObjectFormat, kind: ObjectKind, body: &[u8]) -> Result<Oid> {
+    let header = format!("{} {}\0", kind.name(), body.len());
+    crate::crypto::object_id(format, &[header.as_bytes(), body])
+}
+
+/// Whether `body` parses as `kind` and links only to objects of `format`, and a tree's
+/// entries are in git's order with no name twice.
+#[must_use]
+pub fn valid(format: ObjectFormat, kind: ObjectKind, body: &[u8]) -> bool {
+    match kind {
+        ObjectKind::Commit => Commit::parse(body).is_some_and(|commit| {
+            commit.tree.format() == format
+                && commit
+                    .parents
+                    .iter()
+                    .all(|parent| parent.format() == format)
+        }),
+        ObjectKind::Tree => parse_tree(format, body).is_some_and(|entries| canonical(&entries)),
+        ObjectKind::Blob => true,
+        ObjectKind::Tag => Tag::parse(body).is_some_and(|tag| tag.object.format() == format),
+    }
+}
+
+/// The objects `body` links to and the kind each must have. Gitlinks name commits in other
+/// repositories, so they are left out.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] if `body` doesn't parse as `kind`.
+pub fn links(
+    format: ObjectFormat,
+    kind: ObjectKind,
+    body: &[u8],
+) -> Result<Vec<(Oid, ObjectKind)>> {
+    Ok(match kind {
+        ObjectKind::Blob => Vec::new(),
+        ObjectKind::Tree => parse_tree(format, body)
+            .ok_or(Error::Invalid("tree"))?
+            .into_iter()
+            .filter(|entry| entry.mode != TreeMode::Gitlink)
+            .map(|entry| (entry.oid, entry.mode.kind()))
+            .collect(),
+        ObjectKind::Commit => {
+            let commit = Commit::parse(body).ok_or(Error::Invalid("commit"))?;
+            std::iter::once((commit.tree, ObjectKind::Tree))
+                .chain(
+                    commit
+                        .parents
+                        .into_iter()
+                        .map(|parent| (parent, ObjectKind::Commit)),
+                )
+                .collect()
+        }
+        ObjectKind::Tag => {
+            let tag = Tag::parse(body).ok_or(Error::Invalid("tag"))?;
+            vec![(tag.object, tag.kind)]
+        }
+    })
+}
+
+/// `body` as one zlib stream, as loose objects and pack entries hold it.
+#[must_use]
+pub fn compress(body: &[u8]) -> Vec<u8> {
+    deflate_turbo::compress(
+        body,
+        deflate_turbo::Format::Zlib,
+        deflate_turbo::Level::DEFAULT,
+    )
+}
+
+/// Inflates a zlib stream that must hold exactly `size` bytes.
+#[must_use]
+pub fn decompress(data: &[u8], size: usize) -> Option<Vec<u8>> {
+    // Reused so its fixed Huffman tables are built once per thread, not once per object.
+    thread_local! {
+        static DECOMPRESSOR: RefCell<deflate_turbo::Decompressor> =
+            const { RefCell::new(deflate_turbo::Decompressor::new()) };
+    }
+    let mut body = vec![0; size];
+    let written = DECOMPRESSOR
+        .with_borrow_mut(|d| d.decompress_into(data, &mut body, deflate_turbo::Format::Zlib))
+        .ok()?;
+    (written == size).then_some(body)
+}
+
+/// The header line `name value` of a commit or tag.
+fn header(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let space = line.iter().position(|byte| *byte == b' ')?;
+    Some((line.get(..space)?, line.get(space.checked_add(1)?..)?))
+}
+
+/// The headers and the message, split at the first blank line.
+fn split_message(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    if body.contains(&0) {
+        return None;
+    }
+    let split = body.windows(2).position(|pair| pair == b"\n\n")?;
+    Some((body.get(..split)?, body.get(split.checked_add(2)?..)?))
+}

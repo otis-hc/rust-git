@@ -1,0 +1,104 @@
+[package]
+name = "rust-git"
+description = "Pure-Rust Git for servers and clients: objects, packs, the smart protocol, history, diffs, blame and archives, over storage you provide"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "0BSD OR Apache-2.0"
+authors = ["Hacer-Bark <hacer.bark@proton.me>"]
+repository = "https://tee-git.com/hacer-bark/rust-git"
+documentation = "https://docs.rs/rust-git"
+keywords = ["git", "pack", "smart-http", "server", "sha256"]
+categories = ["development-tools", "network-programming", "parser-implementations"]
+include = ["/src", "/tests", "/LICENSE-*", "/README.md", "/CHANGELOG.md"]
+
+[features]
+default = ["glomar"]
+## Hashing backends: enable exactly one, as both fail to compile. `rustcrypto` needs
+## `default-features = false`.
+glomar = ["dep:glomar"]
+rustcrypto = ["dep:sha1", "dep:sha2", "dep:sha1-checked"]
+## A ready `Store` over tachyon-db.
+tachyon-db = ["dep:tachyon-db"]
+
+[package.metadata.docs.rs]
+features = ["tachyon-db"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+crc-turbo-rs = "0.1"
+deflate-turbo = { version = "0.1", features = ["std"] }
+hex-turbo = "0.4"
+
+glomar = { version = "0.4", optional = true }
+# RustCrypto's 0.10 line, so `sha1-checked` and `sha2` share one `digest`.
+sha1 = { version = "0.10", optional = true }
+sha1-checked = { version = "0.10", optional = true }
+sha2 = { version = "0.10", optional = true }
+tachyon-db = { version = "0.2", optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+rand = "0.10"
+
+[[bench]]
+name = "vs_git"
+harness = false
+required-features = ["tachyon-db"]
+
+[lints.rust]
+warnings = { level = "deny", priority = -1 }
+future_incompatible = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+unused = { level = "deny", priority = -1 }
+missing_docs = "deny"
+missing_debug_implementations = "deny"
+unreachable_pub = "deny"
+unsafe_code = "forbid"
+elided_lifetimes_in_paths = "forbid"
+non_ascii_idents = "forbid"
+let_underscore_drop = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_qualifications = "deny"
+unused_lifetimes = "deny"
+meta_variable_misuse = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(docsrs)'] }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+# Relaxed in `cfg(test)`, so not `forbid`.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+todo = "forbid"
+unimplemented = "forbid"
+unreachable = "forbid"
+dbg_macro = "forbid"
+exit = "forbid"
+print_stdout = "forbid"
+print_stderr = "forbid"
+mem_forget = "forbid"
+allow_attributes_without_reason = "forbid"
+float_arithmetic = "forbid"
+as_underscore = "forbid"
+unwrap_in_result = "forbid"
+get_unwrap = "forbid"
+string_slice = "forbid"
+fallible_impl_from = "forbid"
+# Contradicts rustc's unreachable_pub.
+redundant_pub_crate = "allow"
+
+[lints.rustdoc]
+all = "deny"
+broken_intra_doc_links = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
