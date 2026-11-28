@@ -34,7 +34,8 @@ pub struct ArchiveOptions {
     /// The file format.
     pub format: ArchiveFormat,
     /// Put before every path, as `git archive --prefix`; usually a directory such as
-    /// `project-1.0/`. It may not be absolute, hold a NUL or a `..` component.
+    /// `project-1.0/`. It may not be absolute, hold a NUL or a `..` component, with `\`
+    /// counting as a separator as it does on Windows.
     pub prefix: String,
     /// Every entry's modification time, in seconds since the Unix epoch.
     pub time: i64,
@@ -107,18 +108,22 @@ impl<'s, S: Store + Sync> Archive<'s, S> {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] for a prefix that could escape the extraction directory,
+    /// [`Error::Invalid`] for a prefix or path that could escape the extraction directory,
     /// [`Error::TooLarge`] past `options.limit` bytes of content or a ZIP's 4 GiB, and
     /// backend failures and corrupt trees.
     pub async fn new(store: &'s S, tree: Oid, options: ArchiveOptions) -> Result<Self> {
-        let prefix = &options.prefix;
-        if prefix.starts_with(['/', '\\'])
-            || prefix.contains('\0')
-            || prefix.split(['/', '\\']).any(|part| part == "..")
-        {
+        let prefix = options.prefix.as_bytes();
+        if escapes(prefix) {
             return Err(Error::Invalid("archive prefix"));
         }
         let files = walk::files(store, tree, Limits::default().objects).await?;
+        // Git allows `\` in names, so a file can escape where the prefix alone can't.
+        if files
+            .iter()
+            .any(|file| escapes(&[prefix, &file.path].concat()))
+        {
+            return Err(Error::Invalid("archive path"));
+        }
         let total = files
             .iter()
             .try_fold(0u64, |total, file| total.checked_add(file.size));
@@ -208,6 +213,15 @@ impl<'s, S: Store + Sync> Archive<'s, S> {
         }
         Ok(Some(out))
     }
+}
+
+/// Whether extracting `name` could write outside the extraction directory, with `\` counting
+/// as a separator as it does on Windows.
+fn escapes(name: &[u8]) -> bool {
+    let separator = |byte: &u8| matches!(byte, b'/' | b'\\');
+    name.first().is_some_and(separator)
+        || name.contains(&0)
+        || name.split(separator).any(|part| part == b"..")
 }
 
 struct Entry<'a> {

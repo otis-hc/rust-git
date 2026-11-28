@@ -222,9 +222,12 @@ dependencies = [
 
 [[package]]
 name = "deflate-turbo"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cee96130ae540bbfa3f94b04bfb6b703374fc7d4a7ddaf9028004a893ea8be7c"
+checksum = "f39875cc65bdccf6bed6d55ef481bb8c710b6860f0afd0b4fd39213de2207ee5"
+dependencies = [
+ "crc-turbo-rs",
+]
 
 [[package]]
 name = "digest"

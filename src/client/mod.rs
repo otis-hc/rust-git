@@ -191,14 +191,8 @@ fn split_space(line: &[u8]) -> Option<(&[u8], &[u8])> {
 /// print.
 fn remote_error(message: &[u8]) -> Error {
     let message = String::from_utf8_lossy(message);
-    Error::Remote(
-        message
-            .trim_end()
-            .chars()
-            .take(1024)
-            .map(|char| if char.is_control() { '?' } else { char })
-            .collect(),
-    )
+    let message: String = message.trim_end().chars().take(1024).collect();
+    Error::Remote(crate::error::printable(&message))
 }
 
 /// Decodes the next packet, failing on an `ERR` line.

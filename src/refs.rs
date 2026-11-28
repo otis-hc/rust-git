@@ -113,6 +113,7 @@ impl Report {
     }
 
     /// Parses a report through its closing flush, ignoring `report-status-v2` option lines.
+    /// Control characters in the peer's text are masked as `?`, so it is safe to print.
     ///
     /// ```
     /// use rust_git::refs::Report;
@@ -138,7 +139,7 @@ impl Report {
             packet
                 .and_then(Packet::line)
                 .and_then(|line| std::str::from_utf8(line).ok())
-                .map(str::to_owned)
+                .map(crate::error::printable)
         };
         let unpack = line(pkt_line::decode(&mut data)?).ok_or(Error::Invalid("push report"))?;
         let unpack = match unpack

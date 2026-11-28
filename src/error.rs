@@ -65,5 +65,12 @@ impl std::error::Error for Error {
     }
 }
 
+/// Peer text with control characters masked, so printing it can't drive a terminal.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars()
+        .map(|char| if char.is_control() { '?' } else { char })
+        .collect()
+}
+
 /// Results of this crate.
 pub type Result<T, E = Error> = std::result::Result<T, E>;

@@ -10,6 +10,8 @@ compatible.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-28
+
 ### Added
 
 - Objects, trees, commits, tags and refs in SHA-1 and SHA-256 repositories,
@@ -93,5 +95,10 @@ compatible.
 - `walk::files` and `diff::trees` stop after a GiB of paths, so shared subtrees with long
   names can't make one tree expand into far more memory.
 - `Archive::new` refuses a prefix that is absolute or holds a NUL or `..` component.
+- `Archive::new` also refuses a file whose full name, prefix included, is absolute or holds a
+  `..` component once `\` counts as a separator, as Windows extractors split paths there;
+  git allows `\` in names, so `..\..\evil` could escape the extraction directory.
+- `Report::parse` masks control characters in the peer's text as `?`, as remote errors
+  already were, so printing a push report can't send escape sequences to a terminal.
 - Blame reads each commit once, tar.gz no longer allocates a 64 KiB buffer per
   entry, and tree sorting no longer allocates per comparison.

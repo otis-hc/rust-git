@@ -27,7 +27,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 crc-turbo-rs = "0.1"
-deflate-turbo = { version = "0.1", features = ["std"] }
+deflate-turbo = "0.2"
 hex-turbo = "0.4"
 
 glomar = { version = "0.4", optional = true }

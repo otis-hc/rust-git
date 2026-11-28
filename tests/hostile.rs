@@ -4,8 +4,9 @@ use rust_git::archive::{Archive, ArchiveFormat, ArchiveOptions};
 use rust_git::client::Remote;
 use rust_git::object::{self, Commit, Identity, ObjectKind, Tag, TreeEntry, TreeMode, encode_tree};
 use rust_git::pkt_line;
+use rust_git::refs::Report;
 use rust_git::server::{AdvertisedRef, Advertisement};
-use rust_git::store::{MemoryStore, Transaction, block_on};
+use rust_git::store::{MemoryStore, Transaction, block_on, write_object};
 use rust_git::{Error, ObjectFormat, Oid, Result};
 
 const FORMAT: ObjectFormat = ObjectFormat::Sha256;
@@ -169,6 +170,36 @@ fn ref_names_and_prefixes_cannot_escape() -> Result<()> {
         ..ArchiveOptions::new(ArchiveFormat::Tar)
     };
     assert!(block_on(Archive::new(&store, FORMAT.null(), archive)).is_err());
+    // Git allows `\` in names, which Windows extractors split paths at.
+    let archive_of = |name: &str, prefix: &str| -> Result<()> {
+        block_on(async {
+            let mut txn = store.begin();
+            let oid = write_object(&mut txn, ObjectKind::Blob, b"x\n").await?;
+            let entry = TreeEntry {
+                mode: TreeMode::Regular,
+                name: name.as_bytes(),
+                oid,
+            };
+            let tree = write_object(&mut txn, ObjectKind::Tree, &encode_tree(&[entry])).await?;
+            txn.finish().await?;
+            let options = ArchiveOptions {
+                prefix: prefix.into(),
+                ..ArchiveOptions::new(ArchiveFormat::Zip)
+            };
+            Archive::new(&store, tree, options).await.map(drop)
+        })
+    };
+    let escaping = [r"..\..\evil", r"a\..\..\evil", r"\evil"];
+    let name = escaping.get(rand::random_range(0..escaping.len()));
+    assert!(archive_of("file", r"project\").is_ok());
+    assert!(matches!(
+        archive_of(name.copied().unwrap_or_default(), ""),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        archive_of(r".\evil", r"project\."),
+        Err(Error::Invalid(_))
+    ));
 
     let oid = random_oid()?;
     let reference = |name: &str| AdvertisedRef {
@@ -204,5 +235,24 @@ fn ref_names_and_prefixes_cannot_escape() -> Result<()> {
         [reference("refs/heads/main"), reference("refs/tags/v1")]
     );
     assert!(remote("refs/tags/../../config").is_err());
+    Ok(())
+}
+
+#[test]
+fn push_reports_cannot_drive_a_terminal() -> Result<()> {
+    let control = char::from(rand::random_range(1..b' '));
+    let mut data = Vec::new();
+    pkt_line::encode(format!("unpack {control}]0;title\n").as_bytes(), &mut data)?;
+    pkt_line::encode(
+        format!("ng refs/heads/main {control}[2Jstale\n").as_bytes(),
+        &mut data,
+    )?;
+    pkt_line::flush(&mut data);
+    let report = Report::parse(&data)?;
+    assert_eq!(report.unpack, Err("?]0;title".into()));
+    assert_eq!(
+        report.refs,
+        [("refs/heads/main".into(), Err("?[2Jstale".into()))]
+    );
     Ok(())
 }
