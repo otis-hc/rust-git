@@ -177,7 +177,7 @@ impl Fixture {
 
         let store = tachyon(&dir.0.join("rust-git.db"))?;
         let mut txn = store.begin()?;
-        block_on(pack::ingest(&mut txn, &pack, Limits::default()))?;
+        block_on(pack::ingest(&mut txn, &pack, Limits::default(), &[]))?;
         let update = RefUpdate {
             name: "refs/heads/main".into(),
             old: None,
@@ -211,8 +211,14 @@ fn upload_pack(c: &mut Criterion, name: &str, fixture: &Fixture, haves: &[Oid]) 
     let ours = {
         let advertisement =
             block_on(Advertisement::load(&fixture.store.snapshot()))?.upload_pack(false)?;
-        fetch_request(&Remote::parse(&advertisement)?, &[fixture.main], haves)?
-            .ok_or("nothing to fetch")?
+        fetch_request(
+            &Remote::parse(&advertisement)?,
+            &[fixture.main],
+            haves,
+            &[],
+            None,
+        )?
+        .ok_or("nothing to fetch")?
     };
     let theirs = {
         let advertisement = git(
@@ -220,8 +226,14 @@ fn upload_pack(c: &mut Criterion, name: &str, fixture: &Fixture, haves: &[Oid]) 
             &["upload-pack", "--stateless-rpc", "--advertise-refs", "."],
             b"",
         )?;
-        fetch_request(&Remote::parse(&advertisement)?, &[fixture.main], haves)?
-            .ok_or("nothing to fetch")?
+        fetch_request(
+            &Remote::parse(&advertisement)?,
+            &[fixture.main],
+            haves,
+            &[],
+            None,
+        )?
+        .ok_or("nothing to fetch")?
     };
     let serve = || {
         let store = &fixture.store.snapshot();
@@ -274,7 +286,7 @@ fn push(c: &mut Criterion, fixture: &Fixture) -> Result {
     let remote = Remote::parse(&advertisement)?;
     // git's own pack, with its deltas, as a git client would push.
     let snapshot = &fixture.store.snapshot();
-    let mut request = block_on(Push::new(snapshot, &remote, &[update]))?.commands;
+    let mut request = block_on(Push::new(snapshot, &remote, &[update], &[]))?.commands;
     request.extend_from_slice(&fixture.pack);
     let parsed = PushRequest::parse(&request)?;
 

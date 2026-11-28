@@ -117,6 +117,12 @@ pub trait Store {
         let _ = oid;
         future::ready(Ok(None))
     }
+
+    /// Every object's id, for [`gc::collect`](crate::gc::collect). Defaults to an
+    /// [`Error::Store`] for backends that can't list them.
+    fn objects(&self) -> impl Future<Output = Result<Vec<Oid>>> + Send {
+        future::ready(Err(unsupported()))
+    }
 }
 
 /// A change to a repository, which reads its own writes.
@@ -133,6 +139,16 @@ pub trait Transaction: Store {
     /// Points `HEAD` at `target`, a full ref name. Backends should refuse a name
     /// [`valid_ref_name`](crate::refs::valid_ref_name) rejects, as `target` may come from a peer.
     fn set_head(&mut self, target: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// Removes the objects `oids` that exist, for [`gc::collect`](crate::gc::collect), and
+    /// returns how many went. A backend may keep some, such as the delta bases of objects it
+    /// keeps. It must make [`finish`](Self::finish) fail if a transaction that finished
+    /// meanwhile could have made one of them reachable. Defaults to an [`Error::Store`] for
+    /// backends that can't remove objects.
+    fn remove_objects(&mut self, oids: &[Oid]) -> impl Future<Output = Result<usize>> + Send {
+        let _ = oids;
+        future::ready(Err(unsupported()))
+    }
 
     /// Makes the changes durable.
     fn finish(self) -> impl Future<Output = Result<()>> + Send;
@@ -194,6 +210,14 @@ pub trait BlockingStore {
         let _ = oid;
         Ok(None)
     }
+    /// See [`Store::objects`].
+    ///
+    /// # Errors
+    ///
+    /// Backend failures, and [`Error::Store`] by default.
+    fn objects(&self) -> Result<Vec<Oid>> {
+        Err(unsupported())
+    }
 }
 
 /// [`Transaction`] for synchronous backends.
@@ -216,6 +240,15 @@ pub trait BlockingTransaction: BlockingStore {
     ///
     /// Backend failures.
     fn set_head(&mut self, target: &str) -> Result<()>;
+    /// See [`Transaction::remove_objects`].
+    ///
+    /// # Errors
+    ///
+    /// Backend failures, and [`Error::Store`] by default.
+    fn remove_objects(&mut self, oids: &[Oid]) -> Result<usize> {
+        let _ = oids;
+        Err(unsupported())
+    }
     /// See [`Transaction::finish`].
     ///
     /// # Errors
@@ -256,6 +289,10 @@ impl<T: BlockingStore> Store for T {
     fn introduced(&self, oid: Oid) -> impl Future<Output = Result<Option<Vec<Oid>>>> + Send {
         future::ready(BlockingStore::introduced(self, oid))
     }
+
+    fn objects(&self) -> impl Future<Output = Result<Vec<Oid>>> + Send {
+        future::ready(BlockingStore::objects(self))
+    }
 }
 
 impl<T: BlockingTransaction> Transaction for T {
@@ -269,6 +306,10 @@ impl<T: BlockingTransaction> Transaction for T {
 
     fn set_head(&mut self, target: &str) -> impl Future<Output = Result<()>> + Send {
         future::ready(BlockingTransaction::set_head(self, target))
+    }
+
+    fn remove_objects(&mut self, oids: &[Oid]) -> impl Future<Output = Result<usize>> + Send {
+        future::ready(BlockingTransaction::remove_objects(self, oids))
     }
 
     fn finish(self) -> impl Future<Output = Result<()>> + Send {
@@ -310,4 +351,8 @@ fn commit_node(object: &Object) -> Result<CommitNode> {
     Commit::parse(&object.body)
         .map(|commit| CommitNode::of(&commit))
         .ok_or(Error::Corrupt("commit"))
+}
+
+fn unsupported() -> Error {
+    Error::store("the backend can't list or remove objects")
 }

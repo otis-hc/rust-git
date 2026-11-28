@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use super::{BlockingStore, BlockingTransaction, Info};
@@ -14,7 +14,7 @@ struct Repo {
     head: Option<String>,
     refs: BTreeMap<String, Oid>,
     objects: Objects,
-    /// Bumped by every finished transaction that changed refs or `HEAD`.
+    /// Bumped by every finished transaction that changed refs or `HEAD`, or removed objects.
     version: u64,
 }
 
@@ -38,8 +38,8 @@ pub struct MemoryStore {
     repo: Arc<RwLock<Repo>>,
 }
 
-/// A change to a [`MemoryStore`]. [`finish`](BlockingTransaction::finish) fails if another
-/// transaction changed refs since this one began.
+/// A change to a [`MemoryStore`]. [`finish`](BlockingTransaction::finish) fails if this one
+/// changed refs or removed objects and another that did either finished since it began.
 #[derive(Debug)]
 pub struct MemoryTransaction {
     store: MemoryStore,
@@ -48,6 +48,7 @@ pub struct MemoryTransaction {
     refs: BTreeMap<String, Oid>,
     refs_changed: bool,
     objects: Objects,
+    removed: HashSet<Oid>,
 }
 
 impl MemoryStore {
@@ -75,6 +76,7 @@ impl MemoryStore {
             refs: repo.refs.clone(),
             refs_changed: false,
             objects: HashMap::new(),
+            removed: HashSet::new(),
         }
     }
 
@@ -121,10 +123,18 @@ impl BlockingStore for MemoryStore {
     fn read(&self, oid: Oid) -> Result<Option<Object>> {
         Ok(self.object(oid).map(|found| object(oid, found)))
     }
+
+    fn objects(&self) -> Result<Vec<Oid>> {
+        let repo = self.repo.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(repo.objects.keys().copied().collect())
+    }
 }
 
 impl MemoryTransaction {
     fn object(&self, oid: Oid) -> Option<(ObjectKind, Arc<[u8]>)> {
+        if self.removed.contains(&oid) {
+            return None;
+        }
         self.objects
             .get(&oid)
             .cloned()
@@ -152,10 +162,20 @@ impl BlockingStore for MemoryTransaction {
     fn read(&self, oid: Oid) -> Result<Option<Object>> {
         Ok(self.object(oid).map(|found| object(oid, found)))
     }
+
+    fn objects(&self) -> Result<Vec<Oid>> {
+        let mut oids = BlockingStore::objects(&self.store)?;
+        oids.extend(self.objects.keys().copied());
+        oids.sort_unstable();
+        oids.dedup();
+        oids.retain(|oid| !self.removed.contains(oid));
+        Ok(oids)
+    }
 }
 
 impl BlockingTransaction for MemoryTransaction {
     fn insert(&mut self, entry: &Entry<'_>) -> Result<()> {
+        self.removed.remove(&entry.oid);
         self.objects
             .entry(entry.oid)
             .or_insert_with(|| (entry.kind, Arc::from(entry.body)));
@@ -189,19 +209,37 @@ impl BlockingTransaction for MemoryTransaction {
         Ok(())
     }
 
+    fn remove_objects(&mut self, oids: &[Oid]) -> Result<usize> {
+        let mut removed = 0usize;
+        for oid in oids {
+            if self.object(*oid).is_some() {
+                self.objects.remove(oid);
+                self.removed.insert(*oid);
+                removed = removed.saturating_add(1);
+            }
+        }
+        Ok(removed)
+    }
+
     fn finish(self) -> Result<()> {
         let mut repo = self
             .store
             .repo
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if self.refs_changed {
+        // A transaction that moved refs meanwhile may have pointed one at a removed object.
+        if self.refs_changed || !self.removed.is_empty() {
             if repo.version != self.version {
                 return Err(Error::store("refs changed during the transaction"));
             }
+            repo.version = repo.version.wrapping_add(1);
+        }
+        if self.refs_changed {
             repo.refs = self.refs;
             repo.head = self.head;
-            repo.version = repo.version.wrapping_add(1);
+        }
+        for oid in &self.removed {
+            repo.objects.remove(oid);
         }
         repo.objects.extend(self.objects);
         drop(repo);

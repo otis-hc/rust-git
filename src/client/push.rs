@@ -1,5 +1,5 @@
 use super::Remote;
-use crate::pack::{PackOptions, PackStream};
+use crate::pack::{PackOptions, PackStream, Shallow};
 use crate::pkt_line;
 use crate::refs::RefUpdate;
 use crate::store::Store;
@@ -16,12 +16,19 @@ pub struct Push<'s, S> {
 
 impl<'s, S: Store + Sync> Push<'s, S> {
     /// Plans `updates` against `remote`. Each `old` must be what the remote advertised.
+    /// `shallow` lists the local commits whose parents are missing, from a shallow clone; the
+    /// remote is told of them, and history isn't walked past them.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for malformed updates, deletes the server doesn't offer, or another
     /// object format; and [`PackStream::new`]'s.
-    pub async fn new(store: &'s S, remote: &Remote, updates: &[RefUpdate]) -> Result<Self> {
+    pub async fn new(
+        store: &'s S,
+        remote: &Remote,
+        updates: &[RefUpdate],
+        shallow: &[Oid],
+    ) -> Result<Self> {
         let format = store.format();
         if remote.advertisement.format != format {
             return Err(Error::Invalid("remote of another object format"));
@@ -30,8 +37,14 @@ impl<'s, S: Store + Sync> Push<'s, S> {
         if updates.iter().any(|update| update.new.is_none()) && !remote.offers("delete-refs") {
             return Err(Error::Invalid("remote does not allow deleting refs"));
         }
+        if shallow.iter().any(|oid| oid.format() != format) {
+            return Err(Error::Invalid("shallow id of another format"));
+        }
         let hex = |oid: Option<Oid>| oid.unwrap_or_else(|| format.null()).to_hex();
         let mut commands = Vec::new();
+        for oid in shallow {
+            pkt_line::encode(format!("shallow {oid}\n").as_bytes(), &mut commands)?;
+        }
         for (index, update) in updates.iter().enumerate() {
             let mut line = format!("{} {} {}", hex(update.old), hex(update.new), update.name);
             if index == 0 {
@@ -63,7 +76,11 @@ impl<'s, S: Store + Sync> Push<'s, S> {
             ofs_delta: remote.offers("ofs-delta"),
             ..PackOptions::default()
         };
-        let pack = PackStream::new(store, &wants, &haves, options).await?;
+        let cut = Shallow {
+            receiver: Vec::new(),
+            boundary: shallow.to_vec(),
+        };
+        let pack = PackStream::new(store, &wants, &haves, &cut, options).await?;
         Ok(Self {
             commands,
             pack: Some(pack),

@@ -7,11 +7,12 @@ use std::collections::HashSet;
 #[cfg(feature = "tachyon-db")]
 use rust_git::object;
 use rust_git::object::{Commit, Identity, ObjectKind, TreeEntry, TreeMode, encode_tree};
-use rust_git::pack::{PackDecoder, PackOptions, PackStream, Step};
+use rust_git::pack::{PackDecoder, PackOptions, PackStream, Shallow, Step};
+use rust_git::refs::RefUpdate;
 #[cfg(feature = "tachyon-db")]
 use rust_git::store::TachyonStore;
 use rust_git::store::{MemoryStore, Store, Transaction, block_on, write_object};
-use rust_git::{Error, Limits, ObjectFormat, Oid, Result, walk};
+use rust_git::{Error, Limits, ObjectFormat, Oid, Result, gc, walk};
 
 const FORMAT: ObjectFormat = ObjectFormat::Sha256;
 
@@ -89,7 +90,14 @@ fn pack_objects<S: Store + Sync>(
     haves: &[Oid],
 ) -> Result<HashSet<(Oid, ObjectKind)>> {
     let pack = block_on(async {
-        let mut stream = PackStream::new(store, wants, haves, PackOptions::default()).await?;
+        let mut stream = PackStream::new(
+            store,
+            wants,
+            haves,
+            &Shallow::default(),
+            PackOptions::default(),
+        )
+        .await?;
         let mut pack = Vec::new();
         while let Some(chunk) = stream.next().await? {
             pack.extend(chunk);
@@ -292,5 +300,112 @@ fn packs_match_a_full_walk_whether_or_not_commits_are_indexed()
         assert!(sent.is_subset(&wanted));
         assert!(wanted.difference(&had).all(|object| sent.contains(object)));
     }
+    Ok(())
+}
+
+#[cfg(feature = "tachyon-db")]
+#[test]
+fn abbreviated_ids_find_only_commits() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let db = tachyon_db::Db::in_memory(tachyon_db::Options::default())?;
+    let (tx, repo) = (db.begin_write()?, rand::random());
+    TachyonStore::create(&tx, repo, FORMAT)?;
+    tx.commit()?;
+    let store = TachyonStore::open(&db, repo)?.ok_or("repository missing")?;
+    let mut txn = store.begin()?;
+    let mut commits = Vec::new();
+    for _ in 0..300 {
+        let file = blob(&mut txn)?;
+        // Some are shallow, their parent absent, which leaves them out of the commit index.
+        let absent = rand::random::<[u8; 32]>();
+        let parents = Oid::from_bytes(absent.get(..FORMAT.oid_len()).ok_or("short id")?)
+            .filter(|_| rand::random())
+            .into_iter()
+            .collect();
+        commits.push(commit(&mut txn, parents, &[(b"f", file)])?.0);
+    }
+    block_on(txn.finish())?;
+
+    let snapshot = store.snapshot();
+    let hex = commits.first().ok_or("no commits")?.to_hex();
+    for len in [0, 1, 2, 3, FORMAT.hex_len()] {
+        let prefix = hex.get(..len).ok_or("short id")?;
+        let mut expected: Vec<Oid> = commits
+            .iter()
+            .copied()
+            .filter(|oid| oid.to_hex().starts_with(prefix))
+            .collect();
+        expected.sort();
+        assert_eq!(snapshot.find_commits(prefix, usize::MAX)?, expected);
+    }
+    assert_eq!(snapshot.find_commits("G", 2)?, []);
+    Ok(())
+}
+
+/// Writes a shallow `main` and a `side` branch off it, deletes `side` and collects: what
+/// only `side` and an orphan held goes, while `main`, shared blobs and `keep` stay.
+fn collect_drops_what_no_ref_reaches<T: Transaction + Send + Sync>(
+    begin: impl Fn() -> Result<T>,
+) -> Result<()> {
+    let mut txn = begin()?;
+    let mut live = HashSet::new();
+    let absent = Oid::from_bytes(&rand::random::<[u8; 32]>()).ok_or(Error::Invalid("id"))?;
+    let shared = blob(&mut txn)?;
+    let mut main = absent;
+    for _ in 0..rand::random_range(1..6) {
+        let file = blob(&mut txn)?;
+        let (tip, tree) = commit(&mut txn, vec![main], &[(b"f", file), (b"g", shared)])?;
+        live.extend([file, tree, tip]);
+        main = tip;
+    }
+    let kept = blob(&mut txn)?;
+    live.extend([shared, kept]);
+    let mut garbage = HashSet::from([blob(&mut txn)?]);
+    let mut side = main;
+    for _ in 0..rand::random_range(1..6) {
+        let file = blob(&mut txn)?;
+        let (tip, tree) = commit(&mut txn, vec![side], &[(b"f", file), (b"g", shared)])?;
+        garbage.extend([file, tree, tip]);
+        side = tip;
+    }
+    let update = |name: &str, old, new| RefUpdate {
+        name: name.to_owned(),
+        old,
+        new,
+    };
+    let created = [
+        update("refs/heads/main", None, Some(main)),
+        update("refs/heads/side", None, Some(side)),
+    ];
+    assert!(block_on(txn.update_refs(&created))?);
+    block_on(txn.finish())?;
+
+    let mut txn = begin()?;
+    assert!(block_on(txn.update_refs(&[update(
+        "refs/heads/side",
+        Some(side),
+        None
+    )]))?);
+    assert_eq!(block_on(gc::collect(txn, &[kept]))?, garbage.len());
+    let left: HashSet<Oid> = block_on(begin()?.objects())?.into_iter().collect();
+    assert_eq!(left, live);
+    Ok(())
+}
+
+#[test]
+fn collect_drops_what_no_ref_reaches_in_memory() -> Result<()> {
+    let store = MemoryStore::new(FORMAT);
+    collect_drops_what_no_ref_reaches(|| Ok(store.begin()))
+}
+
+#[cfg(feature = "tachyon-db")]
+#[test]
+fn collect_drops_what_no_ref_reaches_in_tachyon()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let db = tachyon_db::Db::in_memory(tachyon_db::Options::default())?;
+    let (tx, repo) = (db.begin_write()?, rand::random());
+    TachyonStore::create(&tx, repo, FORMAT)?;
+    tx.commit()?;
+    let store = TachyonStore::open(&db, repo)?.ok_or("repository missing")?;
+    collect_drops_what_no_ref_reaches(|| store.begin())?;
     Ok(())
 }

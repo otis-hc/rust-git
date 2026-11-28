@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use super::{write_entry_header, write_header, write_ofs_delta_header, write_ref_delta_header};
+use super::{
+    Shallow, write_entry_header, write_header, write_ofs_delta_header, write_ref_delta_header,
+};
 use crate::crypto::Checksum;
 use crate::object::{self, Object, ObjectKind, Tag, TreeMode, parse_tree};
 use crate::store::{Store, Stored};
@@ -56,7 +58,8 @@ pub struct PackStream<'s, S> {
 impl<'s, S: Store + Sync> PackStream<'s, S> {
     /// Plans a pack of what `wants` reach that `haves` don't. Tags among `wants` are sent and
     /// peeled; `haves` the store lacks are ignored. History is walked newest first and only
-    /// until what the receiver has is told apart from what it lacks.
+    /// until what the receiver has is told apart from what it lacks, and stops at `shallow`'s
+    /// cuts.
     ///
     /// # Errors
     ///
@@ -66,6 +69,7 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
         store: &'s S,
         wants: &[Oid],
         haves: &[Oid],
+        shallow: &Shallow,
         options: PackOptions,
     ) -> Result<Self> {
         let limit = options.limit;
@@ -96,7 +100,8 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
 
         let mut receiver_has = HashSet::new();
         let mut have_commits = Vec::new();
-        for have in haves {
+        // The receiver has its shallow commits, just not their parents.
+        for have in haves.iter().chain(&shallow.receiver) {
             match store.info(*have).await?.map(|info| info.kind) {
                 Some(ObjectKind::Commit) => have_commits.push(*have),
                 // The receiver holds everything below any object it has.
@@ -106,9 +111,11 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
                 None => {}
             }
         }
-        let history = History::walk(store, &want_commits, &have_commits, limit, false).await?;
+        let history =
+            History::walk(store, &want_commits, &have_commits, shallow, limit, false).await?;
+        let cut: HashSet<Oid> = shallow.boundary.iter().copied().collect();
         // A sent commit's first parent is sent too or bounds what the receiver has, so its
-        // introduced objects add up to its whole tree.
+        // introduced objects add up to its whole tree; unless history is cut below it.
         let mut introduced = HashSet::new();
         for (oid, mark) in &history.marks {
             if mark.has {
@@ -119,8 +126,8 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
                 objects.push(*oid);
             }
             match store.introduced(*oid).await? {
-                Some(oids) => introduced.extend(oids),
-                None => want_trees.push(mark.node.tree),
+                Some(oids) if !cut.contains(oid) => introduced.extend(oids),
+                _ => want_trees.push(mark.node.tree),
             }
         }
         if objects.len() > limit {

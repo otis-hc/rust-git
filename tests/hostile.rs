@@ -1,11 +1,14 @@
-//! Objects, refs and advertisements crafted to escape a checkout or smuggle in lines.
+//! Objects, refs, advertisements and requests crafted to escape a checkout, smuggle in lines,
+//! reach hidden history or exhaust the server.
 
 use rust_git::archive::{Archive, ArchiveFormat, ArchiveOptions};
 use rust_git::client::Remote;
+use rust_git::merge::{self, Labels};
 use rust_git::object::{self, Commit, Identity, ObjectKind, Tag, TreeEntry, TreeMode, encode_tree};
 use rust_git::pkt_line;
+use rust_git::refs::RefUpdate;
 use rust_git::refs::Report;
-use rust_git::server::{AdvertisedRef, Advertisement};
+use rust_git::server::{AdvertisedRef, Advertisement, CommandSession};
 use rust_git::store::{MemoryStore, Transaction, block_on, write_object};
 use rust_git::{Error, ObjectFormat, Oid, Result};
 
@@ -254,5 +257,174 @@ fn push_reports_cannot_drive_a_terminal() -> Result<()> {
         report.refs,
         [("refs/heads/main".into(), Err("?[2Jstale".into()))]
     );
+    Ok(())
+}
+
+fn random_blob<T: Transaction + Send>(txn: &mut T) -> Result<Oid> {
+    let body = rand::random::<u128>().to_string();
+    block_on(write_object(txn, ObjectKind::Blob, body.as_bytes()))
+}
+
+fn tree_of<T: Transaction + Send>(txn: &mut T, entries: &[(TreeMode, &[u8], Oid)]) -> Result<Oid> {
+    let entries: Vec<TreeEntry<'_>> = entries
+        .iter()
+        .map(|(mode, name, oid)| TreeEntry {
+            mode: *mode,
+            name,
+            oid: *oid,
+        })
+        .collect();
+    block_on(write_object(txn, ObjectKind::Tree, &encode_tree(&entries)))
+}
+
+fn commit_of<T: Transaction + Send>(txn: &mut T, parents: Vec<Oid>) -> Result<Oid> {
+    let file = random_blob(txn)?;
+    let tree = tree_of(txn, &[(TreeMode::Regular, b"file", file)])?;
+    let who = Identity {
+        name: "A U Thor".into(),
+        email: "author@example.com".into(),
+        time: rand::random_range(0..1 << 31),
+        offset: 0,
+    };
+    let commit = Commit {
+        tree,
+        parents,
+        author: who.clone(),
+        committer: who,
+        message: String::new(),
+    };
+    block_on(write_object(txn, ObjectKind::Commit, &commit.to_bytes()))
+}
+
+fn v2_command(command: &str, args: &[String]) -> Result<Vec<u8>> {
+    let mut request = Vec::new();
+    pkt_line::encode(format!("command={command}\n").as_bytes(), &mut request)?;
+    pkt_line::delimiter(&mut request);
+    for arg in args {
+        pkt_line::encode(format!("{arg}\n").as_bytes(), &mut request)?;
+    }
+    pkt_line::flush(&mut request);
+    Ok(request)
+}
+
+#[test]
+fn shallow_lines_cannot_unshallow_hidden_history() -> Result<()> {
+    let store = MemoryStore::new(FORMAT);
+    let mut txn = store.begin();
+    let main = commit_of(&mut txn, Vec::new())?;
+    // A force-pushed branch that no ref reaches, until garbage collection.
+    let secret = commit_of(&mut txn, Vec::new())?;
+    let hidden = commit_of(&mut txn, vec![secret])?;
+    let update = RefUpdate {
+        name: "refs/heads/main".into(),
+        old: None,
+        new: Some(main),
+    };
+    block_on(txn.update_refs(&[update]))?;
+    block_on(txn.finish())?;
+
+    let deepen: &[&str] = if rand::random() {
+        &["deepen-relative", "deepen 1"]
+    } else {
+        &["deepen 2147483647"]
+    };
+    let mut args = vec![format!("want {main}"), format!("shallow {hidden}")];
+    args.extend(deepen.iter().map(|line| (*line).to_owned()));
+    args.push("done".into());
+    let mut session = CommandSession::new(&block_on(Advertisement::load(&store))?);
+    let response = block_on(session.receive(&store, &v2_command("fetch", &args)?))?;
+    let pack = session.take_pack().ok_or(Error::Invalid("no pack"))?;
+    assert_eq!(pack.wants, [main]);
+    assert!(!response.windows(9).any(|window| window == b"unshallow"));
+    Ok(())
+}
+
+#[test]
+fn ls_refs_lists_each_ref_once_however_prefixes_overlap() -> Result<()> {
+    let names = [
+        "refs/heads/main",
+        "refs/heads/maint",
+        "refs/notes/x",
+        "refs/tags/v1",
+    ];
+    let refs = names
+        .iter()
+        .map(|name| {
+            Ok(AdvertisedRef {
+                name: (*name).into(),
+                oid: random_oid()?,
+                peeled: None,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let advertisement = Advertisement {
+        format: FORMAT,
+        head: None,
+        refs: refs.iter().rev().cloned().collect(),
+    };
+    let mut prefixes = [
+        "refs/heads/main",
+        "refs/tags/",
+        "refs/heads/",
+        "refs/heads/ma",
+    ];
+    let first = rand::random_range(0..prefixes.len());
+    prefixes.swap(0, first);
+    let args: Vec<String> = prefixes
+        .iter()
+        .map(|prefix| format!("ref-prefix {prefix}"))
+        .collect();
+    let mut session = CommandSession::new(&advertisement);
+    let store = MemoryStore::new(FORMAT);
+    let response = block_on(session.receive(&store, &v2_command("ls-refs", &args)?))?;
+    let mut remote = Remote::parse(&advertisement.upload_pack_v2()?)?;
+    remote.read_ls_refs(&response)?;
+    let mut expected = refs;
+    expected.retain(|reference| !reference.name.starts_with("refs/notes/"));
+    assert_eq!(remote.advertisement.refs, expected);
+    Ok(())
+}
+
+#[test]
+fn trees_nested_past_the_stack_still_merge() -> Result<()> {
+    let store = MemoryStore::new(FORMAT);
+    let mut txn = store.begin();
+    let depth = rand::random_range(5_000..8_000);
+    let nest = |txn: &mut _, file| -> Result<Oid> {
+        let mut tree = tree_of(txn, &[(TreeMode::Regular, b"file", file)])?;
+        for _ in 0..depth {
+            tree = tree_of(txn, &[(TreeMode::Tree, b"d", tree)])?;
+        }
+        Ok(tree)
+    };
+    let root = |txn: &mut _, deep, top| {
+        tree_of(
+            txn,
+            &[
+                (TreeMode::Tree, b"d", deep),
+                (TreeMode::Regular, b"top", top),
+            ],
+        )
+    };
+    let (blob_base, blob_theirs) = (random_blob(&mut txn)?, random_blob(&mut txn)?);
+    let (deep_base, deep_theirs) = (nest(&mut txn, blob_base)?, nest(&mut txn, blob_theirs)?);
+    let (top_base, top_ours) = (random_blob(&mut txn)?, random_blob(&mut txn)?);
+    let base = root(&mut txn, deep_base, top_base)?;
+    let ours = root(&mut txn, deep_base, top_ours)?;
+    let theirs = root(&mut txn, deep_theirs, top_base)?;
+    let expected = root(&mut txn, deep_theirs, top_ours)?;
+    let labels = Labels {
+        ours: "ours",
+        theirs: "theirs",
+    };
+    let merged = block_on(merge::trees(
+        &mut txn,
+        Some(base),
+        ours,
+        theirs,
+        labels,
+        1 << 20,
+    ))?;
+    assert_eq!((merged.tree, merged.conflicts), (expected, Vec::new()));
     Ok(())
 }

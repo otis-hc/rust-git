@@ -2,10 +2,13 @@
 
 mod decode;
 mod ingest;
+mod shallow;
 mod write;
 
 pub use decode::{PackDecoder, Step};
 pub use ingest::ingest;
+pub(crate) use shallow::ShallowUpdate;
+pub use shallow::{Deepen, Shallow};
 pub use write::{PackOptions, PackStream, encode};
 
 use crate::object::ObjectKind;

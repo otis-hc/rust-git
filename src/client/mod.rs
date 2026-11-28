@@ -1,4 +1,4 @@
-//! The fetching and pushing side of Git's smart protocol, v0 and v1, for any transport.
+//! The fetching and pushing side of Git's smart protocol, v0, v1 and v2, for any transport.
 //!
 //! Nothing here does I/O: the caller moves bytes, so the same code drives smart HTTP, SSH and
 //! `git://`.
@@ -6,7 +6,12 @@
 //! - **Fetch** (`git-upload-pack`): parse the advertisement with [`Remote::parse`], send
 //!   [`fetch_request`], feed the response to a [`FetchResponse`], then store the pack with
 //!   [`pack::ingest`](crate::pack::ingest) and move refs with
-//!   [`Transaction::update_refs`](crate::store::Transaction::update_refs).
+//!   [`Transaction::update_refs`](crate::store::Transaction::update_refs). A server that
+//!   answered in protocol v2 lists its refs only when asked: send
+//!   [`Remote::ls_refs_request`] and read the answer with [`Remote::read_ls_refs`] first.
+//! - **Shallow clones**: the caller keeps the list of shallow commits, as git keeps
+//!   `.git/shallow`. Pass it and a [`Deepen`](crate::pack::Deepen) to [`fetch_request`], update
+//!   it with [`FetchResponse::update_shallow`], and pass it to [`Push::new`].
 //! - **Push** (`git-receive-pack`): parse the advertisement, send what [`Push::new`] plans,
 //!   commands first and then its pack, and parse the answer with
 //!   [`Report::parse`](crate::refs::Report::parse).
@@ -33,11 +38,14 @@ pub struct Remote {
     pub advertisement: Advertisement,
     /// The capabilities, such as `ofs-delta` or `object-format=sha256`.
     pub capabilities: Vec<String>,
+    /// Whether the server speaks protocol v2, whose refs [`ls_refs_request`](Self::ls_refs_request)
+    /// asks for.
+    pub v2: bool,
 }
 
 impl Remote {
     /// Parses a ref advertisement through its closing flush, with or without smart HTTP's
-    /// `# service=` preamble.
+    /// `# service=` preamble; or a protocol v2 capability advertisement, which lists no refs.
     ///
     /// ```
     /// use rust_git::client::Remote;
@@ -55,7 +63,8 @@ impl Remote {
     /// # Errors
     ///
     /// [`Error::Remote`] for an `ERR` line, [`Error::Invalid`] for anything malformed or
-    /// unfinished or a ref name [`valid_ref_name`] rejects, and [`Error::TooLarge`] past a million refs.
+    /// unfinished or a ref name [`valid_ref_name`] rejects, and [`Error::TooLarge`] past a
+    /// million refs.
     pub fn parse(mut data: &[u8]) -> Result<Self> {
         let mut capabilities: Option<Vec<String>> = None;
         let mut lines = Vec::new();
@@ -74,6 +83,9 @@ impl Remote {
             }
             if line.starts_with(b"# service=") || line == b"version 1" {
                 continue;
+            }
+            if line == b"version 2" && lines.is_empty() && capabilities.is_none() {
+                return Self::parse_v2(data);
             }
             let mut parts = line.splitn(2, |byte| *byte == 0);
             let line = parts.next().unwrap_or_default();
@@ -138,7 +150,145 @@ impl Remote {
         Ok(Self {
             advertisement: Advertisement { format, head, refs },
             capabilities,
+            v2: false,
         })
+    }
+
+    /// The capability lines after `version 2`.
+    fn parse_v2(mut data: &[u8]) -> Result<Self> {
+        let mut capabilities = Vec::new();
+        loop {
+            match next_packet(&mut data)? {
+                Some(Packet::Flush) => break,
+                Some(Packet::Data(line)) => {
+                    let line = line.strip_suffix(b"\n").unwrap_or(line);
+                    let line =
+                        std::str::from_utf8(line).map_err(|_| Error::Invalid("capability"))?;
+                    capabilities.push(line.to_owned());
+                    if capabilities.len() > MAX_REFS {
+                        return Err(Error::TooLarge("capabilities"));
+                    }
+                }
+                _ => return Err(Error::Invalid("unfinished advertisement")),
+            }
+        }
+        let format = match capabilities
+            .iter()
+            .find_map(|cap| cap.strip_prefix("object-format="))
+        {
+            None => ObjectFormat::Sha1,
+            Some(name) => ObjectFormat::from_name(name).ok_or(Error::Invalid("object format"))?,
+        };
+        if !capabilities.iter().any(|cap| cap.starts_with("fetch")) {
+            return Err(Error::Invalid("protocol v2 server without fetch"));
+        }
+        Ok(Self {
+            advertisement: Advertisement {
+                format,
+                head: None,
+                refs: Vec::new(),
+            },
+            capabilities,
+            v2: true,
+        })
+    }
+
+    /// The protocol v2 `ls-refs` request, for the refs starting with one of `prefixes`, or all
+    /// with none; with `HEAD`'s target and peeled tags.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the server doesn't speak protocol v2.
+    pub fn ls_refs_request(&self, prefixes: &[&str]) -> Result<Vec<u8>> {
+        let mut request = self.command("ls-refs")?;
+        let mut args = vec!["symrefs".to_owned(), "peel".to_owned()];
+        if self.features("ls-refs").any(|feature| feature == "unborn") {
+            args.push("unborn".to_owned());
+        }
+        args.extend(prefixes.iter().map(|prefix| format!("ref-prefix {prefix}")));
+        for arg in args {
+            pkt_line::encode(format!("{arg}\n").as_bytes(), &mut request)?;
+        }
+        pkt_line::flush(&mut request);
+        Ok(request)
+    }
+
+    /// Reads a whole `ls-refs` response into [`advertisement`](Self::advertisement).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Remote`] for an `ERR` line, [`Error::Invalid`] for anything malformed or
+    /// unfinished or a ref name [`valid_ref_name`] rejects, and [`Error::TooLarge`] past a
+    /// million refs.
+    pub fn read_ls_refs(&mut self, mut response: &[u8]) -> Result<()> {
+        let format = self.advertisement.format;
+        let (mut head, mut refs) = (None, Vec::new());
+        loop {
+            let line = match next_packet(&mut response)? {
+                Some(Packet::Flush) if response.is_empty() => break,
+                Some(Packet::Data(line)) => line.strip_suffix(b"\n").unwrap_or(line),
+                _ => return Err(Error::Invalid("ls-refs response")),
+            };
+            let line = std::str::from_utf8(line).map_err(|_| Error::Invalid("ls-refs ref"))?;
+            let mut fields = line.split(' ');
+            let (id, name) = (fields.next().unwrap_or_default(), fields.next());
+            let name = name.ok_or(Error::Invalid("ls-refs ref"))?;
+            let (mut target, mut peeled) = (None, None);
+            for attribute in fields {
+                if let Some(value) = attribute.strip_prefix("symref-target:") {
+                    target = Some(value);
+                } else if let Some(value) = attribute.strip_prefix("peeled:") {
+                    peeled = Some(oid_of(value.as_bytes(), format)?);
+                }
+            }
+            if name == "HEAD" {
+                head = target
+                    .filter(|target| valid_ref_name(target))
+                    .map(str::to_owned);
+                continue;
+            }
+            if !valid_ref_name(name) {
+                return Err(Error::Invalid("advertised ref name"));
+            }
+            refs.push(AdvertisedRef {
+                name: name.to_owned(),
+                oid: oid_of(id.as_bytes(), format)?,
+                peeled,
+            });
+            if refs.len() > MAX_REFS {
+                return Err(Error::TooLarge("advertised refs"));
+            }
+        }
+        refs.sort_by(|a, b| a.name.cmp(&b.name));
+        self.advertisement.head = head;
+        self.advertisement.refs = refs;
+        Ok(())
+    }
+
+    /// A protocol v2 command's header, through its delimiter.
+    fn command(&self, name: &str) -> Result<Vec<u8>> {
+        if !self.v2 {
+            return Err(Error::Invalid("not a protocol v2 server"));
+        }
+        let mut request = Vec::new();
+        pkt_line::encode(format!("command={name}\n").as_bytes(), &mut request)?;
+        if self.offers("agent") {
+            pkt_line::encode(format!("{AGENT}\n").as_bytes(), &mut request)?;
+        }
+        if self.offers("object-format") {
+            let format = format!("object-format={}\n", self.advertisement.format.name());
+            pkt_line::encode(format.as_bytes(), &mut request)?;
+        }
+        pkt_line::delimiter(&mut request);
+        Ok(request)
+    }
+
+    /// The features a protocol v2 server lists for `command`, as in `fetch=shallow`.
+    fn features<'a>(&'a self, command: &'a str) -> impl Iterator<Item = &'a str> {
+        self.capabilities
+            .iter()
+            .filter_map(move |cap| cap.strip_prefix(command)?.strip_prefix('='))
+            .flat_map(|features| features.split(' '))
     }
 
     /// Whether the server offers `capability`, by name; `object-format` matches
@@ -180,6 +330,12 @@ impl Remote {
         }
         request
     }
+}
+
+fn oid_of(hex: &[u8], format: ObjectFormat) -> Result<Oid> {
+    Oid::from_hex(hex)
+        .filter(|oid| oid.format() == format)
+        .ok_or(Error::Invalid("advertised id"))
 }
 
 fn split_space(line: &[u8]) -> Option<(&[u8], &[u8])> {

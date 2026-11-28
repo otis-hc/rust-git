@@ -5,14 +5,15 @@
 [![License](https://img.shields.io/crates/l/rust-git)](https://crates.io/crates/rust-git)
 
 Git in pure Rust, for servers and clients: objects, packs, the smart protocol,
-history, diffs, blame and archives. It doesn't open sockets or touch the file
-system. You move the bytes, and it keeps the repository in a storage backend
-you provide. Both SHA-1 and SHA-256 repositories work, and `unsafe` is
-forbidden.
+history, diffs, blame, archives, merges, rebases and garbage collection. It
+doesn't open sockets or touch the file system. You move the bytes, and it keeps
+the repository in a storage backend you provide. Both SHA-1 and SHA-256
+repositories work, and `unsafe` is forbidden.
 
 It's tested against the `git` binary. `git` pushes to and clones from its
 server, its client fetches from and pushes to `git`, `git apply` takes its
-patches, and `git blame` and `git archive` agree with its blame and archives.
+patches, and `git blame`, `git archive`, `git merge-tree` and `git replay` agree
+with its blame, archives, merges and rebases.
 
 ## Serving
 
@@ -57,6 +58,11 @@ fn receive_pack(store: &MemoryStore, body: &[u8]) -> Result<Vec<u8>> {
 size limit. Over SSH, pass `false` to the advertisements and keep one
 `UploadSession` for the whole connection.
 
+That's protocol v0 and v1. For clients that ask for v2, with the
+`Git-Protocol: version=2` header or `GIT_PROTOCOL` over SSH, send
+`Advertisement::upload_pack_v2` and answer with a `CommandSession`. Shallow
+clones work in every version.
+
 ## Fetching and pushing
 
 The client builds requests and reads responses. Here `post` stands for
@@ -78,7 +84,7 @@ fn fetch(
     let Some(main) = remote.get("refs/heads/main") else {
         return Ok(None);
     };
-    let Some(request) = fetch_request(&remote, &[main], &[])? else {
+    let Some(request) = fetch_request(&remote, &[main], &[], &[], None)? else {
         return Ok(Some(main));
     };
     let mut response = FetchResponse::new(&remote);
@@ -88,7 +94,7 @@ fn fetch(
     response.finish()?;
 
     let mut txn = store.begin();
-    block_on(pack::ingest(&mut txn, &received, Limits::default()))?;
+    block_on(pack::ingest(&mut txn, &received, Limits::default(), &[]))?;
     block_on(txn.finish())?;
     Ok(Some(main))
 }
@@ -102,7 +108,7 @@ fn push(
 ) -> Result<Report> {
     let remote = Remote::parse(advertised)?;
     let request = block_on(async {
-        let push = Push::new(store, &remote, updates).await?;
+        let push = Push::new(store, &remote, updates, &[]).await?;
         let mut request = push.commands;
         if let Some(mut pack) = push.pack {
             while let Some(chunk) = pack.next().await? {
@@ -116,7 +122,8 @@ fn push(
 ```
 
 `client::local_haves` lists what to offer as haves, so a fetch only gets
-what's new.
+what's new. A shallow fetch passes a `pack::Deepen` and the local shallow
+commits, and `FetchResponse::update_shallow` tells which those are afterwards.
 
 ## Storage
 
@@ -129,6 +136,7 @@ only a handful of methods: `head`, `refs`, `info` and `read` to read, and
 `insert`, `update_refs`, `set_head` and `finish` to write. Two optional ones
 make it faster: `stored` lets packs copy the bytes it keeps without
 recompressing them, and `commit` lets history walks use a commit index.
+Garbage collection needs two more, `objects` and `remove_objects`.
 
 Two backends come with the crate:
 
@@ -148,6 +156,8 @@ Two backends come with the crate:
 | `diff` | Myers line diffs, tree diffs with exact rename detection, and patches `git apply` accepts |
 | `blame` | Which commit last changed each line, along first parents |
 | `archive` | Zip, tar and tar.gz of a tree, streamed, with the exact size up front for zip and tar |
+| `merge` | Merge bases, three-way merges of commits, trees and lines with conflict markers, cherry-picks and rebases |
+| `gc` | The objects refs reach, and removing the rest |
 | `signed` | The signed payload and signature of a commit or tag (OpenPGP, SSH or X.509), for your verifier |
 | `object`, `pack`, `delta`, `pkt_line` | The formats underneath, for anything the modules above don't cover |
 
@@ -158,9 +168,10 @@ from a broken disk.
 
 ## Not included
 
-There's no transport, working tree or index. The server speaks protocol v0
-and v1 (`git` falls back to them) and doesn't do shallow clones. There's no
-garbage collection, merging or rebasing yet.
+There's no transport, working tree or index: merges and rebases write trees
+and commits, and conflicts come back as data, for you to show or resolve.
+Renames are found only when a file moves unchanged, so a file moved and changed
+on one side and changed on the other conflicts.
 
 ## Configuration
 

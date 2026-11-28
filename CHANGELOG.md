@@ -8,7 +8,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## [Unreleased]
+## [0.2.0] - 2026-11-28
+
+### Added
+
+- Protocol v2 for `git-upload-pack`: `Advertisement::upload_pack_v2` and `server::CommandSession`
+  answer `ls-refs` and `fetch`, so `git` no longer falls back to v0. On the client,
+  `Remote::v2`, `Remote::ls_refs_request` and `Remote::read_ls_refs`.
+- Shallow clones, served and fetched: `pack::Shallow` and `pack::Deepen` cover `deepen`,
+  `deepen-relative`, `deepen-since` and `deepen-not`, and `FetchResponse::update_shallow`
+  applies the server's shallow updates. Pushes from a shallow clone name their shallow
+  commits, and `receive` reads them into `PushRequest::shallow`. The server deepens only
+  shallow commits the wants reach, so a client can't name a hidden one to be sent its history.
+- The `merge` module: `bases` finds merge bases as `git merge-base --all` does, `commits`
+  and `trees` merge three ways with a virtual base for criss-cross histories as git's `ort`
+  does, `text` merges lines with conflict markers, and `cherry_pick` and `rebase` replay
+  commits onto another. Results are written to a transaction and refs are left alone.
+  Trees nested however deep merge without recursion, and `commits` stops with
+  `Error::TooLarge` past 256 merges of merge bases.
+- The `gc` module: `live` lists what refs reach and `collect` removes the rest.
+- `Store::objects` and `Transaction::remove_objects`, optional backend methods that GC needs.
+  `MemoryStore` and `TachyonStore` implement both; `TachyonStore` keeps the delta bases of
+  the objects that stay.
+- `TachyonSnapshot::get_ref` and `TachyonTransaction::get_mut` expose the database
+  transaction, so callers can read and write tables of their own alongside a repository.
+- `TachyonSnapshot::find_commits` finds commits by an abbreviated id.
+- `TachyonStore::init` creates the tables, so `TachyonStore::open` works on a database without
+  repositories.
+
+### Changed
+
+- `client::fetch_request` takes the local shallow commits and an optional `Deepen`,
+  `Push::new` the local shallow commits, `pack::ingest` the commits whose parents a shallow
+  pack leaves out, and `PackStream::new` a `Shallow`.
+- `PackRequest` has a `shallow` field, `PushRequest` a `shallow` field and `Remote` a `v2`
+  field.
+- `TachyonTransaction` is `Sync`, so it works with the `walk`, `diff`, `blame`, `merge` and
+  `gc` helpers that take a `Store + Sync`.
+
+### Fixed
+
+- Upload-pack answered clients that didn't ask for `multi_ack_detailed` as if they had; it now
+  acknowledges only the first common commit for them, as git does.
+- Receive-pack refused pushes from shallow clones, which send `shallow` lines before their
+  commands.
+- `TachyonSnapshot::find_commits` missed commits whose parents are missing, as in shallow
+  clones.
 
 ## [0.1.0] - 2026-11-28
 

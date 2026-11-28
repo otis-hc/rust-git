@@ -8,6 +8,8 @@ mod crypto;
 pub mod delta;
 pub mod diff;
 mod error;
+pub mod gc;
+pub mod merge;
 pub mod object;
 mod oid;
 pub mod pack;

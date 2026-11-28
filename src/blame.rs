@@ -17,8 +17,8 @@ pub struct Origin {
 /// The [`Origin`] of each line of `path` at `commit`, or `None` if it is not a file there.
 ///
 /// The walk follows first parents through at most `limit` commits; lines older than that are
-/// charged to the last commit reached. A file that was renamed, or binary in a parent, is blamed on the commit where the walk
-/// stopped.
+/// charged to the last commit reached. A file that was renamed, or binary in a parent, is
+/// blamed on the commit where the walk stopped.
 ///
 /// ```
 /// use rust_git::blame::blame;

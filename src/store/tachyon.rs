@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tachyon_db::{AsValue, Db, Key, ReadTxn, Ref, TableDef, Value, WriteTxn, record};
 
@@ -108,6 +108,22 @@ pub struct TachyonStore {
 }
 
 impl TachyonStore {
+    /// Creates the tables, so that [`open`](Self::open) works before any repository exists.
+    /// [`create`](Self::create) does this too.
+    ///
+    /// # Errors
+    ///
+    /// Database failures.
+    pub fn init(tx: &WriteTxn) -> Result<()> {
+        tx.open(REPOS).map_err(Error::store)?;
+        tx.open(REFS).map_err(Error::store)?;
+        tx.open(OBJECTS).map_err(Error::store)?;
+        tx.open(DATA).map_err(Error::store)?;
+        tx.open(COMMITS).map_err(Error::store)?;
+        tx.open(INTRODUCED).map_err(Error::store)?;
+        Ok(())
+    }
+
     /// Adds an empty repository `repo` whose `HEAD` points at `refs/heads/main`, inside the
     /// caller's transaction.
     ///
@@ -115,6 +131,8 @@ impl TachyonStore {
     ///
     /// [`Error::Store`] if `repo` exists already, and database failures.
     pub fn create(tx: &WriteTxn, repo: i64, format: ObjectFormat) -> Result<()> {
+        // Readers can only open tables that exist.
+        Self::init(tx)?;
         let mut repos = tx.open(REPOS).map_err(Error::store)?;
         if repos.contains_key(repo).map_err(Error::store)? {
             return Err(Error::store("repository exists already"));
@@ -124,12 +142,6 @@ impl TachyonStore {
             head: "refs/heads/main".to_owned(),
         };
         repos.insert(repo, row).map_err(Error::store)?;
-        // Readers can only open tables that exist.
-        tx.open(REFS).map_err(Error::store)?;
-        tx.open(OBJECTS).map_err(Error::store)?;
-        tx.open(DATA).map_err(Error::store)?;
-        tx.open(COMMITS).map_err(Error::store)?;
-        tx.open(INTRODUCED).map_err(Error::store)?;
         Ok(())
     }
 
@@ -198,7 +210,7 @@ impl TachyonStore {
     #[must_use]
     pub fn transaction(&self, tx: WriteTxn) -> TachyonTransaction {
         TachyonTransaction {
-            tx,
+            tx: Mutex::new(tx),
             repo: Repo::new(self),
             commits: HashMap::new(),
             tree_bytes: 0,
@@ -216,10 +228,53 @@ pub struct TachyonSnapshot {
     repo: Repo,
 }
 
+impl TachyonSnapshot {
+    /// The database snapshot, for reading tables of the caller's own at the same state.
+    #[must_use]
+    pub const fn get_ref(&self) -> &ReadTxn {
+        &self.rx
+    }
+
+    /// Up to `limit` commits whose hex id starts with `prefix`, in id order; an abbreviated
+    /// id is unambiguous when `limit` 2 finds one. A prefix that isn't lowercase hex no longer
+    /// than an id matches nothing.
+    ///
+    /// # Errors
+    ///
+    /// Database failures.
+    pub fn find_commits(&self, prefix: &str, limit: usize) -> Result<Vec<Oid>> {
+        let format = self.repo.format;
+        // Every match lies between the prefix padded with 0s and with fs to a whole id.
+        let pad = |digit: char| {
+            let mut hex = prefix.to_owned();
+            let missing = format.hex_len().saturating_sub(prefix.len());
+            hex.extend(std::iter::repeat_n(digit, missing));
+            Oid::from_hex(hex.as_bytes()).filter(|oid| oid.format() == format)
+        };
+        let (Some(low), Some(high)) = (pad('0'), pad('f')) else {
+            return Ok(Vec::new());
+        };
+        // Not COMMITS: it leaves out commits whose parents are missing, as in shallow clones.
+        let table = self.rx.open(OBJECTS).map_err(Error::store)?;
+        let mut found = Vec::new();
+        for row in table.range(self.repo.key(low)..=self.repo.key(high)) {
+            if found.len() >= limit {
+                break;
+            }
+            let ((_, oid), row) = row.map_err(Error::store)?;
+            if row.kind == ObjectKind::Commit.code() {
+                found.push(stored_oid(&oid)?);
+            }
+        }
+        Ok(found)
+    }
+}
+
 /// A change to a [`TachyonStore`] repository; see [`TachyonStore::begin`]. Dropping it
 /// discards the change.
 pub struct TachyonTransaction {
-    tx: WriteTxn,
+    /// Behind a lock only to make the transaction `Sync`; `&mut self` paths skip it.
+    tx: Mutex<WriteTxn>,
     repo: Repo,
     /// Commits added, indexed once the whole change is in.
     commits: HashMap<Oid, CommitNode>,
@@ -248,6 +303,16 @@ impl std::fmt::Debug for TachyonTransaction {
 }
 
 impl TachyonTransaction {
+    /// The database transaction, for the caller's own tables. Objects added but not yet
+    /// written are invisible to direct reads of this crate's tables.
+    pub fn get_mut(&mut self) -> &mut WriteTxn {
+        self.tx.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn tx(&self) -> MutexGuard<'_, WriteTxn> {
+        self.tx.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Indexes what was added and returns the database transaction, uncommitted, for the
     /// caller to add its own writes and commit.
     ///
@@ -258,7 +323,7 @@ impl TachyonTransaction {
         self.flush()?;
         self.index_commits()?;
         self.index_introduced()?;
-        Ok(self.tx)
+        Ok(self.tx.into_inner().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Writes the held-back object rows. The lock is held throughout, so no read sees part.
@@ -269,13 +334,13 @@ impl TachyonTransaction {
         }
         let key = |oid| self.repo.key(oid);
         let rows = std::mem::take(&mut pending.rows);
-        self.tx
+        self.tx()
             .open(OBJECTS)
             .map_err(Error::store)?
             .extend(rows.into_iter().map(|(oid, row)| (key(oid), row)))
             .map_err(Error::store)?;
         let data = std::mem::take(&mut pending.data);
-        self.tx
+        self.tx()
             .open(DATA)
             .map_err(Error::store)?
             .extend(data.into_iter().map(|(oid, data)| (key(oid), data)))
@@ -294,22 +359,26 @@ impl TachyonTransaction {
             .saturating_add(INTRODUCED_SLACK);
         for (oid, node) in &self.commits {
             let parent = match node.parents.first() {
-                Some(parent) => match self.commits.get(parent) {
-                    Some(found) => Some(found.tree),
-                    None => match self.repo.commit(&self.tx, *parent)? {
+                Some(parent) => {
+                    let found = match self.commits.get(parent) {
                         Some(found) => Some(found.tree),
-                        None => continue,
-                    },
-                },
+                        None => self
+                            .repo
+                            .commit(&*self.tx(), *parent)?
+                            .map(|found| found.tree),
+                    };
+                    let Some(tree) = found else { continue };
+                    Some(tree)
+                }
                 None => None,
             };
             let Some(ids) = self
                 .repo
-                .introduced(&self.tx, node.tree, parent, &mut budget)?
+                .introduced(&*self.tx(), node.tree, parent, &mut budget)?
             else {
                 break;
             };
-            self.tx
+            self.tx()
                 .open(INTRODUCED)
                 .map_err(Error::store)?
                 .insert(self.repo.key(*oid), ids.as_slice())
@@ -349,7 +418,7 @@ impl TachyonTransaction {
                 let found = match generations.get(parent) {
                     Some(found) => *found,
                     None => self
-                        .tx
+                        .tx()
                         .get(COMMITS, self.repo.key(*parent))?
                         .map(|row| row.generation),
                 };
@@ -369,8 +438,9 @@ impl TachyonTransaction {
                     time: node.time,
                     generation,
                 };
-                let mut commits = self.tx.open(COMMITS).map_err(Error::store)?;
-                commits
+                self.tx()
+                    .open(COMMITS)
+                    .map_err(Error::store)?
                     .insert(self.repo.key(oid), row)
                     .map_err(Error::store)?;
             }
@@ -390,6 +460,9 @@ trait Source {
     ) -> Result<Option<V::Owned>>;
 
     fn refs(&self, repo: i64) -> Result<BTreeMap<String, Oid>>;
+
+    /// Every object's id and delta base, by id.
+    fn objects(&self, repo: i64) -> Result<Vec<(Oid, Option<Oid>)>>;
 
     /// An object's row, to read in place.
     fn object(&self, key: &ObjectKey) -> Result<Option<Ref<ObjectKey, ObjectRow>>>;
@@ -417,6 +490,20 @@ macro_rules! source {
                     refs.insert(name, stored_oid(&oid)?);
                 }
                 Ok(refs)
+            }
+
+            fn objects(&self, repo: i64) -> Result<Vec<(Oid, Option<Oid>)>> {
+                let table = self.open(OBJECTS).map_err(Error::store)?;
+                let mut objects = Vec::new();
+                for row in table.range((repo, Vec::new())..) {
+                    let ((owner, oid), row) = row.map_err(Error::store)?;
+                    if owner != repo {
+                        break;
+                    }
+                    let base = row.base.as_deref().map(stored_oid).transpose()?;
+                    objects.push((stored_oid(&oid)?, base));
+                }
+                Ok(objects)
             }
 
             fn object(&self, key: &ObjectKey) -> Result<Option<Ref<ObjectKey, ObjectRow>>> {
@@ -761,7 +848,7 @@ impl Repo {
         Ok(Some(loaded))
     }
 
-    fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
+    fn cache(&self) -> MutexGuard<'_, Cache> {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -798,6 +885,11 @@ impl BlockingStore for TachyonSnapshot {
     fn introduced(&self, oid: Oid) -> Result<Option<Vec<Oid>>> {
         self.repo.introduced_ids(&self.rx, oid)
     }
+
+    fn objects(&self) -> Result<Vec<Oid>> {
+        let objects = self.rx.objects(self.repo.id)?;
+        Ok(objects.into_iter().map(|(oid, _)| oid).collect())
+    }
 }
 
 impl BlockingStore for TachyonTransaction {
@@ -806,35 +898,41 @@ impl BlockingStore for TachyonTransaction {
     }
 
     fn head(&self) -> Result<Option<String>> {
-        self.repo.head(&self.tx)
+        self.repo.head(&*self.tx())
     }
 
     fn refs(&self) -> Result<BTreeMap<String, Oid>> {
-        self.tx.refs(self.repo.id)
+        self.tx().refs(self.repo.id)
     }
 
     fn info(&self, oid: Oid) -> Result<Option<Info>> {
         self.flush()?;
-        self.repo.info(&self.tx, oid)
+        self.repo.info(&*self.tx(), oid)
     }
 
     fn read(&self, oid: Oid) -> Result<Option<Object>> {
         self.flush()?;
-        self.repo.read(&self.tx, oid)
+        self.repo.read(&*self.tx(), oid)
     }
 
     fn stored(&self, oid: Oid) -> Result<Option<Stored>> {
         self.flush()?;
-        self.repo.stored(&self.tx, oid)
+        self.repo.stored(&*self.tx(), oid)
     }
 
     fn commit(&self, oid: Oid) -> Result<Option<CommitNode>> {
         self.flush()?;
-        self.repo.commit(&self.tx, oid)
+        self.repo.commit(&*self.tx(), oid)
     }
 
     fn introduced(&self, oid: Oid) -> Result<Option<Vec<Oid>>> {
-        self.repo.introduced_ids(&self.tx, oid)
+        self.repo.introduced_ids(&*self.tx(), oid)
+    }
+
+    fn objects(&self) -> Result<Vec<Oid>> {
+        self.flush()?;
+        let objects = self.tx().objects(self.repo.id)?;
+        Ok(objects.into_iter().map(|(oid, _)| oid).collect())
     }
 }
 
@@ -846,10 +944,10 @@ impl BlockingTransaction for TachyonTransaction {
             .pending
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
+        let tx = self.tx.get_mut().unwrap_or_else(PoisonError::into_inner);
         let existing = match pending.rows.get(&entry.oid) {
             Some(row) => Some(row.kind),
-            None => self
-                .tx
+            None => tx
                 .object(&self.repo.key(entry.oid))?
                 .map(|row| view(&row).map(|row| row.kind()))
                 .transpose()?,
@@ -869,7 +967,7 @@ impl BlockingTransaction for TachyonTransaction {
         let base_row = match entry.base {
             Some((base, _)) => match pending.rows.get(&base) {
                 Some(row) => Some((row.depth, row.size)),
-                None => match self.tx.object(&self.repo.key(base))? {
+                None => match tx.object(&self.repo.key(base))? {
                     Some(base) => view(&base).map(|row| Some((row.depth(), row.size())))?,
                     None => None,
                 },
@@ -933,7 +1031,8 @@ impl BlockingTransaction for TachyonTransaction {
 
     fn update_refs(&mut self, updates: &[RefUpdate]) -> Result<bool> {
         RefUpdate::validate(updates)?;
-        let mut refs = self.tx.open(REFS).map_err(Error::store)?;
+        let tx = self.tx.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let mut refs = tx.open(REFS).map_err(Error::store)?;
         for update in updates {
             let current = refs
                 .get((self.repo.id, update.name.clone()))
@@ -957,7 +1056,8 @@ impl BlockingTransaction for TachyonTransaction {
         if !valid_ref_name(target) {
             return Err(Error::Invalid("HEAD target"));
         }
-        let mut repos = self.tx.open(REPOS).map_err(Error::store)?;
+        let tx = self.tx.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let mut repos = tx.open(REPOS).map_err(Error::store)?;
         let mut row = repos
             .get(self.repo.id)
             .map_err(Error::store)?
@@ -965,6 +1065,45 @@ impl BlockingTransaction for TachyonTransaction {
         target.clone_into(&mut row.head);
         repos.insert(self.repo.id, row).map_err(Error::store)?;
         Ok(())
+    }
+
+    /// Keeps the delta bases of objects that stay. Write transactions are serialized, so no
+    /// other can make a removed object reachable.
+    fn remove_objects(&mut self, oids: &[Oid]) -> Result<usize> {
+        self.flush()?;
+        let tx = self.tx.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let bases: HashMap<Oid, Option<Oid>> = tx.objects(self.repo.id)?.into_iter().collect();
+        let mut doomed: HashSet<Oid> = oids
+            .iter()
+            .copied()
+            .filter(|oid| bases.contains_key(oid))
+            .collect();
+        let mut kept: Vec<Oid> = bases
+            .keys()
+            .filter(|oid| !doomed.contains(oid))
+            .copied()
+            .collect();
+        while let Some(oid) = kept.pop() {
+            if let Some(Some(base)) = bases.get(&oid)
+                && doomed.remove(base)
+            {
+                kept.push(*base);
+            }
+        }
+        let mut objects = tx.open(OBJECTS).map_err(Error::store)?;
+        let mut data = tx.open(DATA).map_err(Error::store)?;
+        let mut commits = tx.open(COMMITS).map_err(Error::store)?;
+        let mut introduced = tx.open(INTRODUCED).map_err(Error::store)?;
+        for oid in &doomed {
+            let key = self.repo.key(*oid);
+            objects.remove(&key).map_err(Error::store)?;
+            data.remove(&key).map_err(Error::store)?;
+            commits.remove(&key).map_err(Error::store)?;
+            introduced.remove(&key).map_err(Error::store)?;
+        }
+        self.commits.retain(|oid, _| !doomed.contains(oid));
+        *self.repo.cache() = Cache::default();
+        Ok(doomed.len())
     }
 
     fn finish(self) -> Result<()> {

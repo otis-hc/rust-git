@@ -81,3 +81,40 @@ impl Commit {
         out.into_bytes()
     }
 }
+
+/// `body`, a commit, on `tree` and `parents` and committed by `committer`, keeping every other
+/// header and the message byte for byte. Signatures are dropped, as they no longer match.
+pub(crate) fn rewrite(
+    body: &[u8],
+    tree: Oid,
+    parents: &[Oid],
+    committer: &Identity,
+) -> Option<Vec<u8>> {
+    let (headers, message) = split_message(body)?;
+    let mut out = format!("tree {tree}\n");
+    for parent in parents {
+        let _ = writeln!(out, "parent {parent}");
+    }
+    let mut out = out.into_bytes();
+    let mut dropping = false;
+    for line in headers.split(|byte| *byte == b'\n') {
+        // Continuation lines belong to the header before them.
+        if !line.starts_with(b" ") {
+            let (name, _) = header(line)?;
+            dropping = matches!(
+                name,
+                b"tree" | b"parent" | b"committer" | b"gpgsig" | b"gpgsig-sha256" | b"mergetag"
+            );
+            if name == b"committer" {
+                out.extend_from_slice(format!("committer {committer}\n").as_bytes());
+            }
+        }
+        if !dropping {
+            out.extend_from_slice(line);
+            out.push(b'\n');
+        }
+    }
+    out.push(b'\n');
+    out.extend_from_slice(message);
+    Some(out)
+}

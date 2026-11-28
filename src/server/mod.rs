@@ -1,20 +1,27 @@
-//! The serving side of Git's smart protocol, v0 and v1, for any transport.
+//! The serving side of Git's smart protocol, v0, v1 and v2, for any transport.
 //!
 //! Nothing here does I/O: each step takes the bytes the client sent and returns the bytes to
 //! answer with, so the same code serves smart HTTP, SSH and `git://`.
 //!
 //! - **Fetch and clone** (`git-upload-pack`): send [`Advertisement::upload_pack`], feed the
 //!   request to an [`UploadSession`], then send the [`PackStream`](crate::pack::PackStream)
-//!   that [`PackRequest::stream`] opens.
+//!   that [`PackRequest::stream`] opens. Shallow clones and fetches are served too.
+//! - **Protocol v2 fetch**: to a client that asked for version 2, send
+//!   [`Advertisement::upload_pack_v2`] and feed its commands to a [`CommandSession`]
+//!   instead.
 //! - **Push** (`git-receive-pack`): send [`Advertisement::receive_pack`], parse the request
 //!   with [`PushRequest::parse`], apply it with [`receive`], and send the
 //!   [`Report`](crate::refs::Report).
 
 mod receive;
 mod upload;
+mod v2;
 
 pub use receive::{PushCommands, PushRequest, apply_updates, receive};
 pub use upload::{PackRequest, UploadSession};
+pub use v2::CommandSession;
+
+use std::collections::BTreeMap;
 
 use crate::object::ObjectKind;
 use crate::refs::valid_ref_name;
@@ -22,8 +29,8 @@ use crate::store::Store;
 use crate::{Error, ObjectFormat, Oid, Result, pkt_line, walk};
 
 const AGENT: &str = concat!("agent=rust-git/", env!("CARGO_PKG_VERSION"));
-const UPLOAD_CAPABILITIES: &str =
-    "multi_ack_detailed side-band-64k thin-pack ofs-delta no-progress";
+const UPLOAD_CAPABILITIES: &str = "multi_ack_detailed side-band-64k thin-pack ofs-delta \
+    no-progress shallow deepen-since deepen-not deepen-relative";
 const RECEIVE_CAPABILITIES: &str = "report-status report-status-v2 delete-refs atomic ofs-delta";
 /// Most object ids or ref updates one request may carry.
 const MAX_REQUEST_IDS: usize = 65_536;
@@ -123,6 +130,13 @@ impl Advertisement {
             .iter()
             .map(|reference| (reference.oid, reference.name.as_str(), None));
         self.encode("git-receive-pack", http, &caps, lines)
+    }
+
+    fn ref_map(&self) -> BTreeMap<String, Oid> {
+        self.refs
+            .iter()
+            .map(|reference| (reference.name.clone(), reference.oid))
+            .collect()
     }
 
     fn encode<'a>(

@@ -3,6 +3,7 @@
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use crate::object::{ObjectKind, Tag, TreeMode, parse_tree};
+use crate::pack::Shallow;
 use crate::store::{CommitNode, Store};
 use crate::{Error, Oid, Result};
 
@@ -308,7 +309,7 @@ pub async fn compare<S: Store + Sync>(
     head: Oid,
     limit: usize,
 ) -> Result<Compare> {
-    let history = History::walk(store, &[head], &[base], limit, true).await?;
+    let history = History::walk(store, &[head], &[base], &Shallow::default(), limit, true).await?;
     let merge_base = if history.marks.get(&head).is_some_and(|mark| mark.has) {
         Some(head)
     } else {
@@ -499,13 +500,18 @@ pub(crate) struct History {
 
 impl History {
     /// `exact` walks on past unindexed commits, as only a full walk tells their history apart.
+    /// The parents of `shallow.receiver` commits aren't had, and those of `shallow.boundary`
+    /// commits aren't wanted.
     pub(crate) async fn walk<S: Store + Sync>(
         store: &S,
         wants: &[Oid],
         haves: &[Oid],
+        shallow: &Shallow,
         limit: usize,
         exact: bool,
     ) -> Result<Self> {
+        let receiver: HashSet<Oid> = shallow.receiver.iter().copied().collect();
+        let boundary: HashSet<Oid> = shallow.boundary.iter().copied().collect();
         let mut history = Self::default();
         for (oids, has) in [(haves, true), (wants, false)] {
             for oid in oids {
@@ -525,6 +531,9 @@ impl History {
             let has = mark.has;
             if !has {
                 history.lacking = history.lacking.saturating_sub(1);
+            }
+            if (if has { &receiver } else { &boundary }).contains(&oid) {
+                continue;
             }
             for parent in mark.node.parents.clone() {
                 history.push(store, parent, has).await?;

@@ -330,6 +330,17 @@ pub async fn trees<S: Store + Sync>(
     new: Option<Oid>,
     limit: usize,
 ) -> Result<Vec<FileChange>> {
+    changes(store, old, new, limit, false).await
+}
+
+/// [`trees`], with submodules counted as files if `submodules`.
+pub(crate) async fn changes<S: Store + Sync>(
+    store: &S,
+    old: Option<Oid>,
+    new: Option<Oid>,
+    limit: usize,
+    submodules: bool,
+) -> Result<Vec<FileChange>> {
     type Entries = BTreeMap<Vec<u8>, (Oid, TreeMode)>;
     async fn entries<S: Store + Sync>(
         store: &S,
@@ -348,9 +359,9 @@ pub async fn trees<S: Store + Sync>(
             .collect())
     }
     let only = |entry: Option<&(Oid, TreeMode)>, tree: bool| {
-        entry
-            .copied()
-            .filter(|(_, mode)| (*mode == TreeMode::Tree) == tree && *mode != TreeMode::Gitlink)
+        entry.copied().filter(|(_, mode)| {
+            (*mode == TreeMode::Tree) == tree && (submodules || *mode != TreeMode::Gitlink)
+        })
     };
 
     let mut changes = Vec::new();

@@ -12,6 +12,8 @@ pub struct PushRequest<'a> {
     pub updates: Vec<RefUpdate>,
     /// Whether the client asked for a [`Report`]; git always does.
     pub report_status: bool,
+    /// The commits a shallow client has without their parents, which it names first.
+    pub shallow: Vec<Oid>,
     /// The pack, absent when the push only deletes refs.
     pub pack: Option<&'a [u8]>,
 }
@@ -25,10 +27,19 @@ impl<'a> PushRequest<'a> {
     /// 65 536 updates.
     pub fn parse(mut request: &'a [u8]) -> Result<Self> {
         let mut updates = Vec::new();
+        let mut shallow = Vec::new();
         let mut report_status = false;
         loop {
             match pkt_line::decode(&mut request)?.ok_or(Error::Invalid("unfinished push"))? {
                 Packet::Flush => break,
+                Packet::Data(line) if updates.is_empty() && line.starts_with(b"shallow ") => {
+                    shallow.push(
+                        super::oid_field(line, b"shallow ").ok_or(Error::Invalid("shallow"))?,
+                    );
+                    if shallow.len() > MAX_REQUEST_IDS {
+                        return Err(Error::TooLarge("push shallow commits"));
+                    }
+                }
                 Packet::Data(line) => {
                     let mut parts = line.splitn(2, |byte| *byte == 0);
                     let command = parts.next().unwrap_or_default();
@@ -56,6 +67,7 @@ impl<'a> PushRequest<'a> {
         Ok(Self {
             updates,
             report_status,
+            shallow,
             pack,
         })
     }
@@ -119,7 +131,7 @@ pub async fn receive<T: Transaction + Send>(
     limits: Limits,
 ) -> Result<Report> {
     if let Some(pack) = request.pack {
-        match pack::ingest(&mut txn, pack, limits).await {
+        match pack::ingest(&mut txn, pack, limits, &[]).await {
             Ok(_) => {}
             // A push whose objects link outside it and the store lacks a base or link.
             Err(error @ Error::Missing(_)) => return Ok(unpack_failed(&request.updates, &error)),

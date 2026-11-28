@@ -11,9 +11,11 @@ use std::process::{Command, Stdio};
 use rust_git::archive::{Archive, ArchiveFormat, ArchiveOptions};
 use rust_git::blame::blame;
 use rust_git::client::{FetchResponse, Push, Remote, fetch_request};
+use rust_git::merge::{self, Labels, Picked};
 use rust_git::object::{Commit, Identity, ObjectKind, TreeEntry, TreeMode, encode_tree};
+use rust_git::pack::Deepen;
 use rust_git::refs::{RefUpdate, Report};
-use rust_git::server::{self, Advertisement, PushRequest, UploadSession, receive};
+use rust_git::server::{self, Advertisement, CommandSession, PushRequest, UploadSession, receive};
 use rust_git::store::{MemoryStore, Store, Transaction, block_on, write_object};
 #[cfg(feature = "tachyon-db")]
 use rust_git::store::{TachyonSnapshot, TachyonStore, TachyonTransaction};
@@ -41,6 +43,23 @@ impl Drop for Scratch {
 }
 
 fn git(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    git_env(dir, args, input, &[])
+}
+
+fn git_env(dir: &Path, args: &[&str], input: &[u8], env: &[(&str, &str)]) -> Result<Vec<u8>> {
+    let output = run_git(dir, args, input, env)?;
+    if !output.status.success() {
+        return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&output.stderr)).into());
+    }
+    Ok(output.stdout)
+}
+
+fn run_git(
+    dir: &Path,
+    args: &[&str],
+    input: &[u8],
+    env: &[(&str, &str)],
+) -> Result<std::process::Output> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -57,16 +76,13 @@ fn git(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         .env("GIT_AUTHOR_EMAIL", "author@example.com")
         .env("GIT_COMMITTER_NAME", "C O Mitter")
         .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     child.stdin.take().ok_or("stdin")?.write_all(input)?;
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&output.stderr)).into());
-    }
-    Ok(output.stdout)
+    Ok(child.wait_with_output()?)
 }
 
 fn rev_parse(dir: &Path, spec: &str) -> Result<Oid> {
@@ -153,7 +169,7 @@ fn respond<B: Backend>(backend: &B, stream: TcpStream) -> Result {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut target = String::new();
     reader.read_line(&mut target)?;
-    let (mut length, mut gzip) = (0, false);
+    let (mut length, mut gzip, mut v2) = (0, false, false);
     loop {
         let mut header = String::new();
         reader.read_line(&mut header)?;
@@ -165,6 +181,7 @@ fn respond<B: Backend>(backend: &B, stream: TcpStream) -> Result {
             length = value.trim().parse()?;
         }
         gzip |= header == "content-encoding: gzip";
+        v2 |= header.starts_with("git-protocol:") && header.contains("version=2");
         if header.starts_with("transfer-encoding:") {
             return Err("unexpected chunked request".into());
         }
@@ -185,10 +202,23 @@ fn respond<B: Backend>(backend: &B, stream: TcpStream) -> Result {
         let advertisement = Advertisement::load(store).await?;
         let path = target.split(' ').nth(1).unwrap_or_default();
         if path.ends_with("service=git-upload-pack") {
-            Ok((
-                "upload-pack-advertisement",
-                advertisement.upload_pack(true)?,
-            ))
+            let advertised = if v2 {
+                advertisement.upload_pack_v2()?
+            } else {
+                advertisement.upload_pack(true)?
+            };
+            Ok(("upload-pack-advertisement", advertised))
+        } else if path.ends_with("/git-upload-pack") && v2 {
+            let mut session = CommandSession::new(&advertisement);
+            let mut response = session.receive(store, &body).await?;
+            while let Some(request) = session.take_pack() {
+                let mut pack = request.stream(store).await?;
+                while let Some(chunk) = pack.next().await? {
+                    response.extend(chunk);
+                }
+                response.extend(session.receive(store, &[]).await?);
+            }
+            Ok(("upload-pack-result", response))
         } else if path.ends_with("service=git-receive-pack") {
             Ok((
                 "receive-pack-advertisement",
@@ -222,27 +252,51 @@ fn respond<B: Backend>(backend: &B, stream: TcpStream) -> Result {
     Ok(())
 }
 
-/// Fetches `dir`'s `main` into a new store with our client, in randomly cut chunks.
-fn fetch(dir: &Path, format: ObjectFormat) -> Result<(MemoryStore, Oid)> {
-    let advertised = git(
-        dir,
-        &["upload-pack", "--stateless-rpc", "--advertise-refs", "."],
-        b"",
-    )?;
-    let remote = Remote::parse(&advertised)?;
+/// Fetches `dir`'s `main` into a new store with our client over protocol `version`, in
+/// randomly cut chunks. Returns the store, `main` and the store's shallow commits.
+fn fetch(
+    dir: &Path,
+    format: ObjectFormat,
+    version: u8,
+    deepen: Option<&Deepen>,
+) -> Result<(MemoryStore, Oid, Vec<Oid>)> {
+    let upload_pack = |args: &[&str], input: &[u8]| -> Result<Vec<u8>> {
+        let mut command = vec!["upload-pack"];
+        command.extend(args);
+        git_env(
+            dir,
+            &command,
+            input,
+            &[("GIT_PROTOCOL", &format!("version={version}"))],
+        )
+    };
+    let advertised = upload_pack(&["--stateless-rpc", "--advertise-refs", "."], b"")?;
+    let mut remote = Remote::parse(&advertised)?;
+    assert_eq!(remote.v2, version == 2);
+    if remote.v2 {
+        let listed = upload_pack(&["--stateless-rpc", "."], &remote.ls_refs_request(&[])?)?;
+        remote.read_ls_refs(&listed)?;
+    }
     let main = remote.get("refs/heads/main").ok_or("no main")?;
-    let request = fetch_request(&remote, &[main], &[])?.ok_or("nothing to fetch")?;
-    let response = git(dir, &["upload-pack", "--stateless-rpc", "."], &request)?;
+    let request = fetch_request(&remote, &[main], &[], &[], deepen)?.ok_or("nothing to fetch")?;
+    let response = upload_pack(&["--stateless-rpc", "."], &request)?;
     let mut reader = FetchResponse::new(&remote);
     let mut received = Vec::new();
     for chunk in response.chunks(rand::random_range(1..4096)) {
         reader.receive(chunk, &mut received)?;
     }
+    let mut shallow = Vec::new();
+    reader.update_shallow(&mut shallow);
     reader.finish()?;
 
     let store = MemoryStore::new(format);
     let mut txn = store.begin();
-    block_on(pack::ingest(&mut txn, &received, Limits::default()))?;
+    block_on(pack::ingest(
+        &mut txn,
+        &received,
+        Limits::default(),
+        &shallow,
+    ))?;
     let update = RefUpdate {
         name: "refs/heads/main".into(),
         old: None,
@@ -250,31 +304,43 @@ fn fetch(dir: &Path, format: ObjectFormat) -> Result<(MemoryStore, Oid)> {
     };
     assert!(block_on(txn.update_refs(&[update]))?);
     block_on(txn.finish())?;
-    Ok((store, main))
+    Ok((store, main, shallow))
 }
 
 #[test]
 fn git_pushes_to_and_clones_from_our_server() -> Result {
     for format in FORMATS {
-        serve_git(&MemoryStore::new(format), format)?;
-        #[cfg(feature = "tachyon-db")]
-        {
-            let db = tachyon_db::Db::in_memory(tachyon_db::Options::default())?;
-            let (tx, repo) = (db.begin_write()?, rand::random());
-            TachyonStore::create(&tx, repo, format)?;
-            tx.commit()?;
-            serve_git(
-                &TachyonStore::open(&db, repo)?.ok_or("repository missing")?,
-                format,
-            )?;
+        for version in ["0", "2"] {
+            serve_git(&MemoryStore::new(format), format, version)?;
+            #[cfg(feature = "tachyon-db")]
+            {
+                let db = tachyon_db::Db::in_memory(tachyon_db::Options::default())?;
+                let (tx, repo) = (db.begin_write()?, rand::random());
+                TachyonStore::create(&tx, repo, format)?;
+                tx.commit()?;
+                serve_git(
+                    &TachyonStore::open(&db, repo)?.ok_or("repository missing")?,
+                    format,
+                    version,
+                )?;
+            }
         }
     }
     Ok(())
 }
 
-fn serve_git<B: Backend>(backend: &B, format: ObjectFormat) -> Result {
+fn commit_count(dir: &Path) -> Result<usize> {
+    let count = git(dir, &["rev-list", "--count", "HEAD"], b"")?;
+    Ok(std::str::from_utf8(&count)?.trim().parse()?)
+}
+
+fn serve_git<B: Backend>(backend: &B, format: ObjectFormat, version: &str) -> Result {
     let scratch = Scratch::new()?;
     let url = serve(backend.clone())?;
+    let protocol = format!("protocol.version={version}");
+    let fetching = |dir: &Path, args: &[&str]| -> Result<Vec<u8>> {
+        git(dir, &[&["-c", protocol.as_str()], args].concat(), b"")
+    };
     let origin = new_repo(&scratch, "origin", format, false)?;
     commit_random(&origin, 5)?;
     git(&origin, &["tag", "-am", "release", "v1"], b"")?;
@@ -286,7 +352,7 @@ fn serve_git<B: Backend>(backend: &B, format: ObjectFormat) -> Result {
     );
     assert_eq!(refs.get("refs/tags/v1"), Some(&rev_parse(&origin, "v1")?));
 
-    git(&scratch.0, &["clone", "-q", &url, "clone"], b"")?;
+    fetching(&scratch.0, &["clone", "-q", &url, "clone"])?;
     let clone = scratch.0.join("clone");
     git(&clone, &["fsck", "--strict"], b"")?;
     assert_eq!(rev_parse(&clone, "HEAD")?, rev_parse(&origin, "main")?);
@@ -298,9 +364,33 @@ fn serve_git<B: Backend>(backend: &B, format: ObjectFormat) -> Result {
     git(&origin, &["checkout", "-qb", "side"], b"")?;
     commit_random(&origin, 40)?;
     git(&origin, &["checkout", "-q", "main"], b"")?;
-    git(&origin, &["pull", "-q", "--ff-only", &url, "main"], b"")?;
+    fetching(&origin, &["pull", "-q", "--ff-only", &url, "main"])?;
     git(&origin, &["fsck", "--strict"], b"")?;
     assert_eq!(rev_parse(&origin, "main")?, rev_parse(&clone, "main")?);
+
+    // Shallow by depth, by excluded ref and relative depth, pushed from, then unshallowed.
+    let file_url = format!("file://{}", origin.display());
+    fetching(&scratch.0, &["clone", "-q", "--depth=1", &url, "shallow"])?;
+    let shallow = scratch.0.join("shallow");
+    assert_eq!(commit_count(&shallow)?, 1);
+    fetching(&shallow, &["fetch", "-q", "--shallow-exclude=v1", "origin"])?;
+    assert_eq!(commit_count(&shallow)?, 3);
+    fetching(&shallow, &["fetch", "-q", "--deepen=2", "origin"])?;
+    assert_eq!(commit_count(&shallow)?, 5);
+    let ours = std::fs::read_to_string(shallow.join(".git/shallow"))?;
+    fetching(
+        &scratch.0,
+        &["clone", "-q", "--depth=5", &file_url, "reference"],
+    )?;
+    let theirs = std::fs::read_to_string(scratch.0.join("reference/.git/shallow"))?;
+    assert_eq!(ours, theirs);
+    commit_random(&shallow, 1)?;
+    git(&shallow, &["push", "-q", "origin", "main"], b"")?;
+    fetching(&shallow, &["fetch", "-q", "--unshallow", "origin"])?;
+    assert!(!shallow.join(".git/shallow").exists());
+    assert_eq!(commit_count(&shallow)?, 9);
+    git(&shallow, &["fsck", "--strict"], b"")?;
+    fetching(&origin, &["pull", "-q", "--ff-only", &url, "main"])?;
 
     let stale = PushRequest {
         updates: vec![RefUpdate {
@@ -309,6 +399,7 @@ fn serve_git<B: Backend>(backend: &B, format: ObjectFormat) -> Result {
             new: Some(rev_parse(&origin, "main~2")?),
         }],
         report_status: true,
+        shallow: Vec::new(),
         pack: None,
     };
     assert!(!block_on(receive(backend.begin()?, &stale, Limits::default()))?.is_ok());
@@ -324,11 +415,16 @@ fn serve_git<B: Backend>(backend: &B, format: ObjectFormat) -> Result {
 
 #[test]
 fn our_client_fetches_from_and_pushes_to_git() -> Result {
-    for format in FORMATS {
+    for (format, version) in FORMATS
+        .into_iter()
+        .flat_map(|format| [(format, 0), (format, 2)])
+    {
         let scratch = Scratch::new()?;
         let source = new_repo(&scratch, "source", format, false)?;
         commit_random(&source, 4)?;
-        let (store, main) = fetch(&source, format)?;
+        let (store, main, shallow) = fetch(&source, format, version, Some(&Deepen::Depth(2)))?;
+        assert_eq!(shallow, [rev_parse(&source, "main~1")?]);
+        assert!(block_on(store.info(rev_parse(&source, "main~2")?))?.is_none());
 
         let tip = block_on(store.read(main))?.ok_or("tip missing")?;
         let parent = Commit::parse(&tip.body).ok_or("tip")?;
@@ -374,7 +470,7 @@ fn our_client_fetches_from_and_pushes_to_git() -> Result {
             new: Some(blob.1),
         };
         let request = block_on(async {
-            let push = Push::new(&store, &remote, &[update]).await?;
+            let push = Push::new(&store, &remote, &[update], &shallow).await?;
             let mut request = push.commands;
             if let Some(mut pack) = push.pack {
                 while let Some(chunk) = pack.next().await? {
@@ -433,7 +529,7 @@ fn diffs_apply_with_git_and_blame_matches_it() -> Result {
         git(&repo, &["add", "-A"], b"")?;
         git(&repo, &["update-index", "--chmod=+x", "notes"], b"")?;
         git(&repo, &["commit", "-qm", "last"], b"")?;
-        let (store, head) = fetch(&repo, format)?;
+        let (store, head, _) = fetch(&repo, format, 0, None)?;
 
         let tree = |spec: &str| rev_parse(&repo, &format!("{spec}^{{tree}}"));
         let changes = block_on(diff::trees(
@@ -517,7 +613,7 @@ fn archives_extract_like_git_archive() -> Result {
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )?;
     commit_random(&repo, 2)?;
-    let (store, head) = fetch(&repo, ObjectFormat::Sha256)?;
+    let (store, head, _) = fetch(&repo, ObjectFormat::Sha256, 2, None)?;
     let commit = Commit::parse(&block_on(store.read(head))?.ok_or("head")?.body).ok_or("commit")?;
 
     let expected = scratch.0.join("expected");
@@ -595,6 +691,235 @@ fn archives_extract_like_git_archive() -> Result {
             std::os::unix::fs::PermissionsExt::mode(&executable.permissions()) & 0o111,
             0o111
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "tachyon-db")]
+fn removing_objects_keeps_the_delta_bases_of_the_rest() -> Result {
+    let scratch = Scratch::new()?;
+    for format in FORMATS {
+        let dir = new_repo(&scratch, format.name(), format, false)?;
+        commit_random(&dir, 8)?;
+        let pack = git(&dir, &["pack-objects", "--stdout", "--revs"], b"HEAD\n")?;
+
+        let db = tachyon_db::Db::in_memory(tachyon_db::Options::default())?;
+        let (tx, repo) = (db.begin_write()?, rand::random());
+        TachyonStore::create(&tx, repo, format)?;
+        tx.commit()?;
+        let store = TachyonStore::open(&db, repo)?.ok_or("repository missing")?;
+        let mut txn = store.begin()?;
+        block_on(pack::ingest(&mut txn, &pack, Limits::default(), &[]))?;
+        let all = block_on(txn.objects())?;
+        let mut delta = None;
+        for oid in &all {
+            if block_on(txn.stored(*oid))?.is_some_and(|stored| stored.base.is_some()) {
+                delta = Some(*oid);
+            }
+        }
+        let delta = delta.ok_or("no stored delta")?;
+        let doomed: Vec<Oid> = all.iter().copied().filter(|oid| *oid != delta).collect();
+        let removed = block_on(txn.remove_objects(&doomed))?;
+        block_on(txn.finish())?;
+
+        let snapshot = store.snapshot();
+        let left = block_on(snapshot.objects())?;
+        assert_eq!(left.len() + removed, all.len());
+        assert!(left.len() > 1 && left.contains(&delta));
+        assert!(block_on(snapshot.read(delta))?.is_some());
+    }
+    Ok(())
+}
+
+/// Replaces lines `lines` of `notes`, the first always and the rest at random.
+fn edit_lines(dir: &Path, lines: std::ops::Range<usize>) -> Result {
+    let text = std::fs::read_to_string(dir.join("notes"))?;
+    let mut notes: Vec<String> = text.lines().map(str::to_owned).collect();
+    let start = lines.start;
+    for (at, line) in notes.iter_mut().enumerate().skip(start).take(lines.len()) {
+        if at == start || rand::random() {
+            *line = format!("{:032x}", rand::random::<u128>());
+        }
+    }
+    std::fs::write(dir.join("notes"), notes.join("\n") + "\n")?;
+    Ok(())
+}
+
+fn random_file(dir: &Path, name: &str) -> Result {
+    std::fs::write(dir.join(name), format!("{:x}\n", rand::random::<u128>()))?;
+    Ok(())
+}
+
+fn commit_all(dir: &Path) -> Result {
+    git(dir, &["add", "-A"], b"")?;
+    git(dir, &["commit", "-qm", "change"], b"")?;
+    Ok(())
+}
+
+/// `git merge-tree`'s tree and conflicted paths.
+fn git_merge_tree(dir: &Path, ours: &str, theirs: &str) -> Result<(Oid, Vec<Vec<u8>>)> {
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        ours,
+        theirs,
+    ];
+    let output = run_git(dir, &args, b"", &[])?;
+    let mut lines = output
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty());
+    let tree = Oid::from_hex(lines.next().ok_or("no tree")?).ok_or("tree id")?;
+    Ok((tree, lines.map(<[u8]>::to_vec).collect()))
+}
+
+/// `main` and `topic`, which merge cleanly; `left` and `right`, which conflict; and `a` and
+/// `b`, which have two merge bases.
+fn branches_to_merge(repo: &Path) -> Result {
+    let notes: Vec<String> = (0..40)
+        .map(|_| format!("{:032x}", rand::random::<u128>()))
+        .collect();
+    std::fs::write(repo.join("notes"), notes.join("\n") + "\n")?;
+    for name in ["other", "gone", "moved"] {
+        random_file(repo, name)?;
+    }
+    commit_all(repo)?;
+    git(repo, &["checkout", "-qb", "topic"], b"")?;
+    edit_lines(repo, 25..40)?;
+    std::fs::create_dir(repo.join("dir"))?;
+    git(repo, &["mv", "moved", "dir/moved"], b"")?;
+    std::fs::remove_file(repo.join("gone"))?;
+    random_file(repo, "topic-new")?;
+    commit_all(repo)?;
+    random_file(repo, "topic-later")?;
+    git(repo, &["add", "-A"], b"")?;
+    let latin1 = [
+        "-c",
+        "i18n.commitEncoding=ISO-8859-1",
+        "commit",
+        "-q",
+        "-F",
+        "-",
+    ];
+    git(repo, &latin1, b"caf\xe9\n")?;
+    git(repo, &["checkout", "-q", "main"], b"")?;
+    edit_lines(repo, 0..15)?;
+    random_file(repo, "moved")?;
+    random_file(repo, "main-new")?;
+    commit_all(repo)?;
+    // `left` and `right` conflict in a line, and in a file one deletes and one changes.
+    for (branch, line) in [("left", "left\n"), ("right", "right\n")] {
+        git(repo, &["checkout", "-qb", branch, "main"], b"")?;
+        let text = std::fs::read_to_string(repo.join("notes"))?;
+        let mut notes: Vec<&str> = text.lines().collect();
+        notes.insert(5, line.trim_end());
+        std::fs::write(repo.join("notes"), notes.join("\n") + "\n")?;
+        if branch == "left" {
+            std::fs::remove_file(repo.join("other"))?;
+        } else {
+            random_file(repo, "other")?;
+        }
+        commit_all(repo)?;
+    }
+    // `a` and `b` merge each other, so they have two merge bases.
+    for (branch, file) in [("a", "a-file"), ("b", "b-file")] {
+        git(repo, &["checkout", "-qb", branch, "main"], b"")?;
+        random_file(repo, file)?;
+        commit_all(repo)?;
+    }
+    git(repo, &["checkout", "-q", "a"], b"")?;
+    git(repo, &["merge", "-q", "--no-edit", "b"], b"")?;
+    git(repo, &["checkout", "-q", "b"], b"")?;
+    git(repo, &["merge", "-q", "--no-edit", "a~1"], b"")?;
+    for (branch, file) in [("a", "a-file"), ("b", "b-file")] {
+        git(repo, &["checkout", "-q", branch], b"")?;
+        random_file(repo, file)?;
+        commit_all(repo)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn merges_and_rebases_like_git() -> Result {
+    for format in FORMATS {
+        let scratch = Scratch::new()?;
+        let repo = new_repo(&scratch, "repo", format, false)?;
+        branches_to_merge(&repo)?;
+
+        let store = MemoryStore::new(format);
+        let mut txn = store.begin();
+        let pack = git(&repo, &["pack-objects", "--stdout", "--all"], b"")?;
+        block_on(pack::ingest(&mut txn, &pack, Limits::default(), &[]))?;
+        for (ours, theirs, conflicted) in [
+            ("main", "topic", false),
+            ("left", "right", true),
+            ("a", "b", false),
+        ] {
+            let (tree, paths) = git_merge_tree(&repo, ours, theirs)?;
+            let labels = Labels { ours, theirs };
+            let (ours, theirs) = (rev_parse(&repo, ours)?, rev_parse(&repo, theirs)?);
+            let merged = block_on(merge::commits(&mut txn, ours, theirs, labels, 1000))?;
+            assert_eq!(merged.tree, tree);
+            let ours_paths: Vec<Vec<u8>> = merged
+                .conflicts
+                .into_iter()
+                .map(|conflict| conflict.path)
+                .collect();
+            assert_eq!(ours_paths, paths);
+            assert_eq!(paths.is_empty(), !conflicted);
+        }
+        let mut bases = block_on(merge::bases(
+            &txn,
+            rev_parse(&repo, "a")?,
+            rev_parse(&repo, "b")?,
+            1000,
+        ))?;
+        let listed = git(&repo, &["merge-base", "--all", "a", "b"], b"")?;
+        let mut expected: Vec<Oid> = listed
+            .split(|byte| *byte == b'\n')
+            .filter_map(Oid::from_hex)
+            .collect();
+        bases.sort();
+        expected.sort();
+        assert_eq!((bases.len(), &bases), (2, &expected));
+
+        let date = [("GIT_COMMITTER_DATE", "1700000000 +0100")];
+        let replayed = git_env(
+            &repo,
+            &["replay", "--onto", "main", "main..topic"],
+            b"",
+            &date,
+        )?;
+        let replayed = String::from_utf8(replayed)?;
+        let tip = replayed
+            .split(' ')
+            .nth(2)
+            .and_then(|hex| Oid::from_hex(hex.as_bytes()))
+            .ok_or("replay")?;
+        let tip_body = git(&repo, &["cat-file", "commit", &tip.to_hex()], b"")?;
+        let committer = Commit::parse(&tip_body).ok_or("commit")?.committer;
+        let (main, topic) = (rev_parse(&repo, "main")?, rev_parse(&repo, "topic")?);
+        let rebased = block_on(merge::rebase(&mut txn, main, topic, main, &committer, 1000))?;
+        assert!(rebased.conflict.is_none());
+        let first = rebased.picked.first().and_then(|(_, new)| *new);
+        assert_eq!(first, Some(rev_parse(&repo, &format!("{tip}~1"))?));
+        // `git replay` re-encodes messages to UTF-8; ours stay as they were, encoding and all.
+        let last = block_on(txn.read(rebased.tip))?.ok_or("rebased tip")?.body;
+        let tree = rev_parse(&repo, &format!("{tip}^{{tree}}"))?;
+        assert_eq!(Commit::parse(&last).ok_or("commit")?.tree, tree);
+        assert!(last.ends_with(b"\nencoding ISO-8859-1\n\ncaf\xe9\n"));
+        // Picking a change the rebased branch has already leaves nothing to commit.
+        let picked = block_on(merge::cherry_pick(
+            &mut txn,
+            topic,
+            rebased.tip,
+            &committer,
+            1000,
+        ))?;
+        assert_eq!(picked, Picked::Empty);
     }
     Ok(())
 }

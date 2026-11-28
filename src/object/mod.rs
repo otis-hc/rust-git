@@ -6,6 +6,7 @@ mod tag;
 mod tree;
 
 pub use commit::Commit;
+pub(crate) use commit::rewrite as rewrite_commit;
 pub use identity::Identity;
 pub use tag::Tag;
 pub use tree::{TreeEntry, TreeMode, encode_tree, parse_tree};

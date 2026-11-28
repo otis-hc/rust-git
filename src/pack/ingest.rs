@@ -3,13 +3,14 @@ use std::collections::{HashMap, HashSet};
 use super::{PackDecoder, Step};
 use crate::object::{self, ObjectKind};
 use crate::store::Transaction;
-use crate::{Error, Limits, Result};
+use crate::{Error, Limits, Oid, Result};
 
 /// Decodes `pack` into `txn` and checks that everything it adds is connected: each link names
 /// an object of the right kind that the pack or the repository holds.
 ///
-/// Thin-pack bases are read from `txn`. Returns how many objects the pack held. Refs are left
-/// alone; update them, then [`finish`](Transaction::finish) the transaction.
+/// Thin-pack bases are read from `txn`. The parents of `shallow` commits, which a shallow fetch
+/// leaves out, may be missing. Returns how many objects the pack held. Refs are left alone;
+/// update them, then [`finish`](Transaction::finish) the transaction.
 ///
 /// # Errors
 ///
@@ -19,15 +20,21 @@ pub async fn ingest<T: Transaction + Send>(
     txn: &mut T,
     pack: &[u8],
     limits: Limits,
+    shallow: &[Oid],
 ) -> Result<usize> {
     let format = txn.format();
+    let shallow: HashSet<Oid> = shallow.iter().copied().collect();
     let mut decoder = PackDecoder::new(format, pack, limits)?;
     let mut kinds = HashMap::with_capacity(decoder.len());
     let mut links = HashSet::new();
     loop {
         match decoder.step()? {
             Step::Entry(entry) => {
-                links.extend(object::links(format, entry.kind, entry.body)?);
+                let mut linked = object::links(format, entry.kind, entry.body)?;
+                if shallow.contains(&entry.oid) {
+                    linked.retain(|(_, kind)| *kind != ObjectKind::Commit);
+                }
+                links.extend(linked);
                 kinds.insert(entry.oid, entry.kind);
                 txn.insert(&entry).await?;
             }
