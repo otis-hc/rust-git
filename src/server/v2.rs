@@ -45,6 +45,9 @@ pub struct CommandSession {
     advertisement: Advertisement,
     advertised: HashSet<Oid>,
     input: Vec<u8>,
+    /// Bytes and packets of the unfinished command at the start of `input` already decoded.
+    scanned: usize,
+    packets: usize,
     finished: bool,
     pack: Option<PackRequest>,
 }
@@ -89,6 +92,8 @@ impl CommandSession {
                 .collect(),
             advertisement,
             input: Vec::new(),
+            scanned: 0,
+            packets: 0,
             finished: false,
             pack: None,
         }
@@ -118,26 +123,41 @@ impl CommandSession {
             return Err(Error::TooLarge("upload request"));
         }
         self.input.extend_from_slice(data);
-        let input = std::mem::take(&mut self.input);
-        let mut rest = input.as_slice();
+        let mut input = std::mem::take(&mut self.input);
+        // Where the next command starts in `input`.
+        let mut start = 0;
         let mut out = Vec::new();
         'commands: while !self.finished && self.pack.is_none() && out.len() < MAX_ANSWER {
-            let mut next = rest;
-            let mut packets = Vec::new();
+            // A command trickling in is scanned once, not again with each call.
+            let command = input.get(start..).unwrap_or_default();
+            let mut next = command.get(self.scanned..).unwrap_or_default();
             loop {
                 match pkt_line::decode(&mut next)? {
-                    None => break 'commands,
+                    None => {
+                        self.scanned = command.len().saturating_sub(next.len());
+                        break 'commands;
+                    }
                     Some(Packet::Flush) => break,
-                    Some(packet) => packets.push(packet),
+                    Some(_) => self.packets = self.packets.saturating_add(1),
                 }
-                if packets.len() > MAX_REQUEST_IDS {
+                if self.packets > MAX_REQUEST_IDS {
                     return Err(Error::TooLarge("upload request ids"));
                 }
             }
-            rest = next;
+            let end = command.len().saturating_sub(next.len());
+            let mut whole = command.get(..end).unwrap_or_default();
+            let mut packets = Vec::with_capacity(self.packets);
+            while let Some(packet) = pkt_line::decode(&mut whole)? {
+                if packet != Packet::Flush {
+                    packets.push(packet);
+                }
+            }
+            (self.scanned, self.packets) = (0, 0);
+            start = start.saturating_add(end);
             self.command(store, &packets, &mut out).await?;
         }
-        self.input = rest.to_vec();
+        input.drain(..start);
+        self.input = input;
         Ok(out)
     }
 

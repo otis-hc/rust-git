@@ -140,9 +140,9 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "cpu-dispatch"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fba338cbac7bdcc61cbd30695550e0b36ed2fd09b72000a1dd19088fc4fc266"
+checksum = "6cfdb2164c8fe24608ce1ae215d75adafeee4ac0e74764b144acf0b2831c6513"
 
 [[package]]
 name = "cpufeatures"
@@ -276,9 +276,9 @@ dependencies = [
 
 [[package]]
 name = "glomar"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd1a24ca9f4aea5316fd8a014092a82a61789e6771eec98a7ed7573f0d3cd042"
+checksum = "bd718df7d915718a29f339b9e8e4e02115f22dbaa5edeca48a31729f563f6d60"
 dependencies = [
  "cpu-dispatch",
  "getrandom",
@@ -428,7 +428,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rust-git"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crc-turbo-rs",
  "criterion",

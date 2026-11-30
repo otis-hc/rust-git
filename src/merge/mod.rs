@@ -3,7 +3,7 @@
 //! Each writes the objects it makes to a transaction and leaves refs alone, so the caller
 //! decides what a result is committed as and which ref moves to it.
 //!
-//! Renames are found only when a file moves unchanged, as in [`diff`](crate::diff); a file
+//! Renames are found only when a file moves unchanged, as in [`diff`]; a file
 //! moved and changed on one side and changed on the other conflicts as a deletion.
 //!
 //! ```
@@ -38,10 +38,11 @@ use std::collections::HashSet;
 pub use rebase::{Picked, Rebase, cherry_pick, rebase};
 pub use text::{Labels, TextMerge, text};
 pub use tree::trees;
+use tree::trees_within;
 
 use crate::object::TreeMode;
 use crate::store::{Store, Transaction};
-use crate::{Error, Oid, Result, walk};
+use crate::{Error, Oid, Result, diff, walk};
 
 /// Most merges of merge bases one merge makes. Each walks history whole, and a ladder of
 /// criss-cross merges nests them as deep as it is long.
@@ -128,17 +129,26 @@ pub async fn commits<T: Transaction + Send + Sync>(
     limit: usize,
 ) -> Result<Merge> {
     let found = bases(&*txn, ours, theirs, limit).await?;
-    let mut budget = MAX_VIRTUAL_MERGES;
+    let mut budget = Budget {
+        merges: MAX_VIRTUAL_MERGES,
+        diff: diff::MIN_COST,
+    };
     let base = virtual_base(txn, found, limit, &mut budget).await?;
     let (ours, theirs) = (tree_of(&*txn, ours).await?, tree_of(&*txn, theirs).await?);
-    trees(txn, base, ours, theirs, labels, limit).await
+    trees_within(txn, base, ours, theirs, labels, limit, &mut budget.diff).await
+}
+
+/// What is left for one merge of commits to spend.
+struct Budget {
+    merges: usize,
+    diff: usize,
 }
 
 async fn virtual_base<T: Transaction + Send + Sync>(
     txn: &mut T,
     mut bases: Vec<Oid>,
     limit: usize,
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> Result<Option<Oid>> {
     // Oldest first, as git merges them.
     bases.reverse();
@@ -148,7 +158,8 @@ async fn virtual_base<T: Transaction + Send + Sync>(
     let mut tree = tree_of(&*txn, *first).await?;
     let mut merged = vec![*first];
     for next in rest {
-        *budget = budget
+        budget.merges = budget
+            .merges
             .checked_sub(1)
             .ok_or(Error::TooLarge("merge bases"))?;
         let inner = best_common(&*txn, &merged, &[*next], limit).await?;
@@ -158,7 +169,7 @@ async fn virtual_base<T: Transaction + Send + Sync>(
             ours: "Temporary merge branch 1",
             theirs: "Temporary merge branch 2",
         };
-        tree = trees(txn, inner, tree, next_tree, labels, limit)
+        tree = trees_within(txn, inner, tree, next_tree, labels, limit, &mut budget.diff)
             .await?
             .tree;
         merged.push(*next);

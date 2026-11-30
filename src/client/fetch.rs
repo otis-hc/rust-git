@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::{Remote, next_packet};
+use super::{MAX_REFS, Remote, next_packet};
 use crate::object::ObjectKind;
 use crate::pack::Deepen;
 use crate::pkt_line::{self, Packet};
@@ -199,15 +199,15 @@ impl FetchResponse {
     ///
     /// # Errors
     ///
-    /// [`Error::Remote`] for the server's error message and [`Error::Invalid`] for a
-    /// malformed response.
+    /// [`Error::Remote`] for the server's error message, [`Error::Invalid`] for a
+    /// malformed response, and [`Error::TooLarge`] past a million shallow updates.
     pub fn receive(&mut self, data: &[u8], pack: &mut Vec<u8>) -> Result<()> {
         if self.state == State::Pack && !self.sideband {
             pack.extend_from_slice(data);
             return Ok(());
         }
         self.input.extend_from_slice(data);
-        let input = std::mem::take(&mut self.input);
+        let mut input = std::mem::take(&mut self.input);
         let mut rest = input.as_slice();
         while self.state != State::Done {
             if self.state == State::Acknowledgements && !self.sideband && rest.starts_with(b"PACK")
@@ -247,7 +247,10 @@ impl FetchResponse {
         if self.state == State::Done && !rest.is_empty() {
             return Err(Error::Invalid("data after the fetch response"));
         }
-        self.input = rest.to_vec();
+        // Drained rather than copied, so a packet sent a byte at a time isn't copied per byte.
+        let used = input.len().saturating_sub(rest.len());
+        input.drain(..used);
+        self.input = input;
         Ok(())
     }
 
@@ -271,6 +274,9 @@ impl FetchResponse {
             self.acknowledged = true;
         } else {
             return Ok(self.v2 && matches!(line, b"acknowledgments" | b"ready" | b"shallow-info"));
+        }
+        if self.shallow.len().saturating_add(self.unshallow.len()) > MAX_REFS {
+            return Err(Error::TooLarge("shallow updates"));
         }
         Ok(true)
     }

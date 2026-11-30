@@ -1,7 +1,8 @@
 //! Differences between trees and between files, as `git diff` shows them.
 //!
 //! Line diffs use Myers' algorithm in linear space, so they are minimal unless the inputs are
-//! large and very different; renames are found only when a file moves unchanged.
+//! large and very different; a merge, rebase or blame diffing many files shares one bound on
+//! that cost. Renames are found only when a file moves unchanged.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -124,24 +125,31 @@ pub fn hunks<'a>(old: &'a [u8], new: &'a [u8], context: usize) -> Vec<Hunk<'a>> 
         .collect()
 }
 
-/// Myers steps an edit script may take per line of input, and at least, before the search
-/// for the shortest one stops and what is left shows as deleted and inserted. Without a bound,
-/// large unrelated inputs take time quadratic in their length.
+/// Myers steps an edit script may take per line of input, plus a floor once per operation,
+/// before the search for the shortest one stops and what is left shows as deleted and
+/// inserted. Without a bound, large unrelated inputs take time quadratic in their length.
 const COST_PER_LINE: usize = 64;
-const MIN_COST: usize = 1 << 24;
+pub(crate) const MIN_COST: usize = 1 << 24;
 
 /// An edit script from `old` to `new`, one op per line, where `Context` keeps a line. It is
 /// minimal unless finding that would cost more than a bound linear in the input.
 #[must_use]
 pub fn edits(old: &[&[u8]], new: &[&[u8]]) -> Vec<LineKind> {
+    let mut budget = MIN_COST;
+    edits_within(old, new, &mut budget)
+}
+
+/// [`edits`], adding its share to `budget`, which operations diffing many inputs share so
+/// that [`MIN_COST`] is spent once, not per input.
+pub(crate) fn edits_within(old: &[&[u8]], new: &[&[u8]], budget: &mut usize) -> Vec<LineKind> {
     // Comparing small ids is cheaper than comparing lines.
     let mut ids = HashMap::new();
     let old = intern(&mut ids, old);
     let new = intern(&mut ids, new);
     let lines = old.len().saturating_add(new.len());
-    let mut budget = lines.saturating_mul(COST_PER_LINE).max(MIN_COST);
+    *budget = budget.saturating_add(lines.saturating_mul(COST_PER_LINE));
     let mut ops = Vec::with_capacity(lines);
-    diff(&old, &new, &mut ops, &mut budget);
+    diff(&old, &new, &mut ops, budget);
     ops
 }
 

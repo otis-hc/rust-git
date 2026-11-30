@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
-use super::{Conflict, Labels, Merge, text};
+use super::text::text_within;
+use super::{Conflict, Labels, Merge};
 use crate::diff::{self, FileChange};
 use crate::object::{ObjectKind, TreeEntry, TreeMode, encode_tree, parse_tree};
 use crate::store::{Store, Transaction, write_object};
@@ -25,6 +26,20 @@ pub async fn trees<T: Transaction + Send + Sync>(
     labels: Labels<'_>,
     limit: usize,
 ) -> Result<Merge> {
+    let mut budget = diff::MIN_COST;
+    trees_within(txn, base, ours, theirs, labels, limit, &mut budget).await
+}
+
+/// [`trees`], diffing files within `budget` as [`diff::edits_within`] does.
+pub(crate) async fn trees_within<T: Transaction + Send + Sync>(
+    txn: &mut T,
+    base: Option<Oid>,
+    ours: Oid,
+    theirs: Oid,
+    labels: Labels<'_>,
+    limit: usize,
+    budget: &mut usize,
+) -> Result<Merge> {
     let ours_changes = diff::changes(&*txn, base, Some(ours), limit, true).await?;
     let theirs_changes = diff::changes(&*txn, base, Some(theirs), limit, true).await?;
     let mut merge = TreeMerge {
@@ -34,6 +49,7 @@ pub async fn trees<T: Transaction + Send + Sync>(
         to: HashMap::new(),
         edits: BTreeMap::new(),
         conflicts: Vec::new(),
+        budget: *budget,
     };
     for change in &ours_changes {
         if change.old.is_some() {
@@ -56,6 +72,7 @@ pub async fn trees<T: Transaction + Send + Sync>(
         Some(tree) => tree,
         None => write_object(merge.txn, ObjectKind::Tree, b"").await?,
     };
+    *budget = merge.budget;
     let mut conflicts = merge.conflicts;
     conflicts.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Merge { tree, conflicts })
@@ -71,6 +88,7 @@ struct TreeMerge<'t, 'c, 'l, T> {
     /// What to set each path to in our tree.
     edits: BTreeMap<Vec<u8>, Side>,
     conflicts: Vec<Conflict>,
+    budget: usize,
 }
 
 impl<T: Transaction + Send + Sync> TreeMerge<'_, '_, '_, T> {
@@ -177,7 +195,13 @@ impl<T: Transaction + Send + Sync> TreeMerge<'_, '_, '_, T> {
         {
             return Ok(None);
         }
-        let merged = text(&base_body, &ours_body, &theirs_body, self.labels);
+        let merged = text_within(
+            &base_body,
+            &ours_body,
+            &theirs_body,
+            self.labels,
+            &mut self.budget,
+        );
         let oid = write_object(self.txn, ObjectKind::Blob, &merged.body).await?;
         Ok(Some((oid, merged.conflicts == 0)))
     }

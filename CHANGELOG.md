@@ -8,6 +8,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## [Unreleased]
+
+## [0.2.1] - 2026-11-30
+
+### Fixed
+
+- `UploadSession` checked each `have` against every common commit found so far, so one
+  request of 65 536 haves cost seconds of server CPU; the check is now a set lookup.
+- `delta::apply` reserved the result length a delta declares before checking it, so a few
+  bytes of delta could reserve up to the object size limit.
+- A request trickled in a few bytes at a time cost time quadratic in its size, up to
+  seconds for one `CommandSession` command: each call decoded the unfinished command again
+  and copied what was left of the input. `CommandSession`, `UploadSession` and
+  `FetchResponse` now scan each byte once and drain what they used.
+- `FetchResponse` kept every `shallow` and `unshallow` line a server sent; past a million it
+  now fails with `Error::TooLarge`.
+- Each line diff could spend its 16M-step floor, so a merge of many small conflicting files,
+  a `rebase`, a criss-cross `merge::commits` or a `blame` paid it per file or commit. They
+  now share one floor, and each diff adds a share linear in its lines.
+- `Archive::new` walked up to ten million files from a few small, deeply shared trees before
+  checking `ArchiveOptions::limit`, taking seconds and a GiB of memory. The walk now stops at
+  the limit.
+
+### Changed
+
+- `blame` no longer touches every traced line for each commit that leaves the file unchanged.
+- `ArchiveOptions::limit` counts each file's path and 512 bytes for its header besides its
+  content, so an archive of many empty files no longer passes it.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added

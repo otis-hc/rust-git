@@ -46,6 +46,7 @@ pub struct UploadSession {
     /// Haves of the current round, answered at its flush or `done`.
     haves: Vec<Oid>,
     common: Vec<Oid>,
+    common_set: HashSet<Oid>,
     input: Vec<u8>,
     wants_complete: bool,
     options: PackOptions,
@@ -102,6 +103,7 @@ impl UploadSession {
             multi_ack: false,
             haves: Vec::new(),
             common: Vec::new(),
+            common_set: HashSet::new(),
             input: Vec::new(),
             wants_complete: false,
             options: PackOptions::default(),
@@ -135,7 +137,7 @@ impl UploadSession {
             return Err(Error::TooLarge("upload request"));
         }
         self.input.extend_from_slice(data);
-        let input = std::mem::take(&mut self.input);
+        let mut input = std::mem::take(&mut self.input);
         let mut rest = input.as_slice();
         let mut out = Vec::new();
         while let Some(packet) = pkt_line::decode(&mut rest)? {
@@ -149,7 +151,10 @@ impl UploadSession {
                 return Err(Error::TooLarge("upload request ids"));
             }
         }
-        self.input = rest.to_vec();
+        // Drained rather than copied, so a packet sent a byte at a time isn't copied per byte.
+        let used = input.len().saturating_sub(rest.len());
+        input.drain(..used);
+        self.input = input;
         Ok(out)
     }
 
@@ -201,7 +206,7 @@ impl UploadSession {
                 wants.extend(update.wants);
                 self.pack = Some(PackRequest {
                     wants: unique(wants),
-                    common: unique(std::mem::take(&mut self.common)),
+                    common: std::mem::take(&mut self.common),
                     shallow: update.cut,
                     options: self.options,
                 });
@@ -240,7 +245,7 @@ impl UploadSession {
     /// Without `multi_ack` only the first common commit is acknowledged, as git does.
     async fn acknowledge<S: Store + Sync>(&mut self, store: &S, out: &mut Vec<u8>) -> Result<()> {
         for oid in unique(std::mem::take(&mut self.haves)) {
-            if self.common.contains(&oid) || store.info(oid).await?.is_none() {
+            if self.common_set.contains(&oid) || store.info(oid).await?.is_none() {
                 continue;
             }
             if self.multi_ack {
@@ -249,6 +254,7 @@ impl UploadSession {
                 pkt_line::encode(format!("ACK {oid}\n").as_bytes(), out)?;
             }
             self.common.push(oid);
+            self.common_set.insert(oid);
         }
         Ok(())
     }

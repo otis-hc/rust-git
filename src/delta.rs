@@ -45,7 +45,8 @@ pub fn apply(base: &[u8], mut delta: &[u8], limit: usize) -> Option<Vec<u8>> {
     if result_len > limit {
         return None;
     }
-    let mut out = Vec::with_capacity(result_len);
+    // The declared length is unchecked until the end; don't let it reserve memory up front.
+    let mut out = Vec::with_capacity(result_len.min(base.len().saturating_add(delta.len())));
     while let Some((&command, rest)) = delta.split_first() {
         delta = rest;
         let chunk = if command & 0x80 == 0 {

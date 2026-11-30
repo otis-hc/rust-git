@@ -1,6 +1,6 @@
 //! Which commit last changed each line of a file, as `git blame --first-parent` tells.
 
-use crate::diff::{LineKind, edits, is_binary, lines};
+use crate::diff::{self, LineKind, edits_within, is_binary, lines};
 use crate::object::{ObjectKind, TreeMode};
 use crate::store::Store;
 use crate::{Error, Oid, Result, walk};
@@ -61,9 +61,10 @@ pub async fn blame<S: Store + Sync>(
     let body = walk::read_kind(store, blob, ObjectKind::Blob).await?;
     let count = lines(&body).len();
     let mut origins: Vec<Origin> = (0..count).map(|line| Origin { commit, line }).collect();
-    // Where each still-traced line sits in the version being looked at.
+    // Where each still-traced line sits in `current`, the version of the file at `at`.
     let mut traced: Vec<Option<usize>> = (0..count).map(Some).collect();
-    let mut current = body;
+    let (mut current, mut at) = (body, commit);
+    let mut budget = diff::MIN_COST;
     for _ in 0..limit {
         let Some(parent) = node.parents.first().copied() else {
             break;
@@ -74,41 +75,42 @@ pub async fn blame<S: Store + Sync>(
         };
         node = parent_node;
         if parent_blob == blob {
-            for (origin, at) in origins.iter_mut().zip(&traced) {
-                if at.is_some() {
-                    origin.commit = parent;
-                }
-            }
+            at = parent;
             continue;
         }
         let parent_body = walk::read_kind(store, parent_blob, ObjectKind::Blob).await?;
         if is_binary(&parent_body) {
             break;
         }
-        let in_parent = parent_lines(&parent_body, &current);
-        for (origin, at) in origins.iter_mut().zip(traced.iter_mut()) {
-            *at = at.and_then(|line| in_parent.get(line).copied().flatten());
-            if let Some(line) = *at {
-                *origin = Origin {
-                    commit: parent,
-                    line,
-                };
+        let in_parent = parent_lines(&parent_body, &current, &mut budget);
+        let mut any_traced = false;
+        for (origin, traced) in origins.iter_mut().zip(traced.iter_mut()) {
+            let Some(line) = *traced else { continue };
+            *traced = in_parent.get(line).copied().flatten();
+            if traced.is_none() {
+                *origin = Origin { commit: at, line };
             }
+            any_traced |= traced.is_some();
         }
-        if traced.iter().all(Option::is_none) {
-            break;
+        if !any_traced {
+            return Ok(Some(origins));
         }
-        (current, blob) = (parent_body, parent_blob);
+        (current, blob, at) = (parent_body, parent_blob, parent);
+    }
+    for (origin, traced) in origins.iter_mut().zip(traced) {
+        if let Some(line) = traced {
+            *origin = Origin { commit: at, line };
+        }
     }
     Ok(Some(origins))
 }
 
 /// For each line of `child`, its index in `parent` if it was kept from there.
-fn parent_lines(parent: &[u8], child: &[u8]) -> Vec<Option<usize>> {
+fn parent_lines(parent: &[u8], child: &[u8], budget: &mut usize) -> Vec<Option<usize>> {
     let (parent, child) = (lines(parent), lines(child));
     let mut mapped = Vec::with_capacity(child.len());
     let mut at_parent = 0usize;
-    for op in edits(&parent, &child) {
+    for op in edits_within(&parent, &child, budget) {
         match op {
             LineKind::Context => {
                 mapped.push(Some(at_parent));

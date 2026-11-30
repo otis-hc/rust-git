@@ -28,6 +28,10 @@ pub enum ArchiveFormat {
     TarGz,
 }
 
+/// What each tree entry counts against [`ArchiveOptions::limit`] besides its path and
+/// content: a tar header's size.
+const ENTRY_COST: u64 = 512;
+
 /// What to archive and how.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArchiveOptions {
@@ -39,7 +43,8 @@ pub struct ArchiveOptions {
     pub prefix: String,
     /// Every entry's modification time, in seconds since the Unix epoch.
     pub time: i64,
-    /// Most bytes of file content the archive may take in.
+    /// Most bytes the archive may take in: file content, plus each file's path and 512 bytes
+    /// for its header.
     pub limit: u64,
 }
 
@@ -109,14 +114,20 @@ impl<'s, S: Store + Sync> Archive<'s, S> {
     /// # Errors
     ///
     /// [`Error::Invalid`] for a prefix or path that could escape the extraction directory,
-    /// [`Error::TooLarge`] past `options.limit` bytes of content or a ZIP's 4 GiB, and
+    /// [`Error::TooLarge`] past `options.limit` or a ZIP's 4 GiB, and
     /// backend failures and corrupt trees.
     pub async fn new(store: &'s S, tree: Oid, options: ArchiveOptions) -> Result<Self> {
         let prefix = options.prefix.as_bytes();
         if escapes(prefix) {
             return Err(Error::Invalid("archive prefix"));
         }
-        let files = walk::files(store, tree, Limits::default().objects).await?;
+        // Bounded by the limit before the walk, as a few small trees can nest millions of files.
+        let entries = usize::try_from(options.limit / ENTRY_COST)
+            .unwrap_or(usize::MAX)
+            .min(Limits::default().objects);
+        let path_bytes = usize::try_from(options.limit).unwrap_or(usize::MAX);
+        let path_bytes = path_bytes.min(walk::MAX_PATH_BYTES);
+        let files = walk::files_within(store, tree, entries, path_bytes).await?;
         // Git allows `\` in names, so a file can escape where the prefix alone can't.
         if files
             .iter()
@@ -124,9 +135,13 @@ impl<'s, S: Store + Sync> Archive<'s, S> {
         {
             return Err(Error::Invalid("archive path"));
         }
-        let total = files
-            .iter()
-            .try_fold(0u64, |total, file| total.checked_add(file.size));
+        let total = files.iter().try_fold(0u64, |total, file| {
+            let path = u64::try_from(file.path.len()).ok()?;
+            total
+                .checked_add(file.size)?
+                .checked_add(path)?
+                .checked_add(ENTRY_COST)
+        });
         if total.is_none_or(|total| total > options.limit) {
             return Err(Error::TooLarge("archive content"));
         }

@@ -428,3 +428,63 @@ fn trees_nested_past_the_stack_still_merge() -> Result<()> {
     assert_eq!((merged.tree, merged.conflicts), (expected, Vec::new()));
     Ok(())
 }
+
+#[test]
+fn requests_trickled_in_are_answered_as_whole_ones() -> Result<()> {
+    let store = MemoryStore::new(FORMAT);
+    let mut txn = store.begin();
+    let main = commit_of(&mut txn, Vec::new())?;
+    let update = RefUpdate {
+        name: "refs/heads/main".into(),
+        old: None,
+        new: Some(main),
+    };
+    block_on(txn.update_refs(&[update]))?;
+    block_on(txn.finish())?;
+
+    let mut args = vec![format!("want {main}")];
+    for _ in 0..rand::random_range(1..2_000) {
+        args.push(format!("have {}", random_oid()?));
+    }
+    args.push("done".into());
+    let mut request = v2_command("ls-refs", &[])?;
+    request.extend(v2_command("fetch", &args)?);
+    let advertisement = block_on(Advertisement::load(&store))?;
+    let mut whole = CommandSession::new(&advertisement);
+    let expected = block_on(whole.receive(&store, &request))?;
+    let mut trickled = CommandSession::new(&advertisement);
+    let mut response = Vec::new();
+    let mut rest = request.as_slice();
+    while !rest.is_empty() {
+        let (chunk, tail) = rest.split_at(rand::random_range(1..=rest.len().min(100)));
+        response.extend(block_on(trickled.receive(&store, chunk))?);
+        rest = tail;
+    }
+    assert_eq!(response, expected);
+    assert_eq!(trickled.take_pack(), whole.take_pack());
+    Ok(())
+}
+
+#[test]
+fn archives_of_tree_bombs_stop_at_the_limit() -> Result<()> {
+    let store = MemoryStore::new(FORMAT);
+    let mut txn = store.begin();
+    let names: Vec<Vec<u8>> = (0..16).map(|i| format!("{i:x}").into_bytes()).collect();
+    let mut tree = block_on(write_object(&mut txn, ObjectKind::Blob, b""))?;
+    let mut mode = TreeMode::Regular;
+    // 16^5 empty files from five small trees.
+    for _ in 0..5 {
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (mode, name.as_slice(), tree))
+            .collect();
+        tree = tree_of(&mut txn, &entries)?;
+        mode = TreeMode::Tree;
+    }
+    block_on(txn.finish())?;
+    let mut options = ArchiveOptions::new(ArchiveFormat::Zip);
+    options.limit = rand::random_range(0..1 << 24);
+    let archive = block_on(Archive::new(&store, tree, options));
+    assert!(matches!(archive, Err(Error::TooLarge(_))));
+    Ok(())
+}

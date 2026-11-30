@@ -168,10 +168,20 @@ pub async fn tree_path<S: Store + Sync>(
 /// [`Error::TooLarge`] past `limit` entries or a GiB of paths, and backend failures and corrupt
 /// trees.
 pub async fn files<S: Store + Sync>(store: &S, tree: Oid, limit: usize) -> Result<Vec<File>> {
+    files_within(store, tree, limit, MAX_PATH_BYTES).await
+}
+
+/// [`files`], with at most `path_bytes` of paths.
+pub(crate) async fn files_within<S: Store + Sync>(
+    store: &S,
+    tree: Oid,
+    limit: usize,
+    path_bytes: usize,
+) -> Result<Vec<File>> {
     let mut files = Vec::new();
     let mut stack = vec![(Vec::new(), tree)];
     let mut visited = 0usize;
-    let mut budget = MAX_PATH_BYTES;
+    let mut budget = path_bytes;
     while let Some((prefix, oid)) = stack.pop() {
         let body = read_kind(store, oid, ObjectKind::Tree).await?;
         let entries = parse_tree(store.format(), &body).ok_or(Error::Corrupt("tree"))?;

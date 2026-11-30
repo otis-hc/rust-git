@@ -1,7 +1,7 @@
-use super::{Labels, Merge, tree_of, trees};
+use super::{Labels, Merge, tree_of, trees_within};
 use crate::object::{self, Commit, Identity, ObjectKind};
 use crate::store::{Transaction, write_object};
-use crate::{Error, Oid, Result, walk};
+use crate::{Error, Oid, Result, diff, walk};
 
 /// What picking one commit made.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,6 +43,18 @@ pub async fn cherry_pick<T: Transaction + Send + Sync>(
     committer: &Identity,
     limit: usize,
 ) -> Result<Picked> {
+    let mut budget = diff::MIN_COST;
+    pick(txn, commit, onto, committer, limit, &mut budget).await
+}
+
+async fn pick<T: Transaction + Send + Sync>(
+    txn: &mut T,
+    commit: Oid,
+    onto: Oid,
+    committer: &Identity,
+    limit: usize,
+    budget: &mut usize,
+) -> Result<Picked> {
     let body = walk::read_kind(&*txn, commit, ObjectKind::Commit).await?;
     let parsed = Commit::parse(&body).ok_or(Error::Corrupt("commit"))?;
     let base = match parsed.parents.as_slice() {
@@ -56,7 +68,7 @@ pub async fn cherry_pick<T: Transaction + Send + Sync>(
         ours: &onto.to_hex(),
         theirs: &theirs_label,
     };
-    let merge = trees(txn, base, ours, parsed.tree, labels, limit).await?;
+    let merge = trees_within(txn, base, ours, parsed.tree, labels, limit, budget).await?;
     if !merge.conflicts.is_empty() {
         return Ok(Picked::Conflict(merge));
     }
@@ -94,12 +106,13 @@ pub async fn rebase<T: Transaction + Send + Sync>(
         picked: Vec::new(),
         conflict: None,
     };
+    let mut budget = diff::MIN_COST;
     for commit in ahead {
         let node = txn.commit(commit).await?.ok_or(Error::Missing(commit))?;
         if node.parents.len() > 1 {
             continue;
         }
-        match cherry_pick(txn, commit, rebase.tip, committer, limit).await? {
+        match pick(txn, commit, rebase.tip, committer, limit, &mut budget).await? {
             Picked::Commit(new) => {
                 rebase.tip = new;
                 rebase.picked.push((commit, Some(new)));

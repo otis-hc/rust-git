@@ -44,10 +44,22 @@ struct Change {
 /// ```
 #[must_use]
 pub fn text(base: &[u8], ours: &[u8], theirs: &[u8], labels: Labels<'_>) -> TextMerge {
+    let mut budget = diff::MIN_COST;
+    text_within(base, ours, theirs, labels, &mut budget)
+}
+
+/// [`text`], diffing within `budget` as [`diff::edits_within`] does.
+pub(crate) fn text_within(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    labels: Labels<'_>,
+    budget: &mut usize,
+) -> TextMerge {
     let (base, ours, theirs) = (diff::lines(base), diff::lines(ours), diff::lines(theirs));
     let mut changes = [
-        changes(&base, &ours).into_iter().peekable(),
-        changes(&base, &theirs).into_iter().peekable(),
+        changes(&base, &ours, budget).into_iter().peekable(),
+        changes(&base, &theirs, budget).into_iter().peekable(),
     ];
     let mut merged = TextMerge {
         body: Vec::new(),
@@ -90,18 +102,18 @@ pub fn text(base: &[u8], ours: &[u8], theirs: &[u8], labels: Labels<'_>) -> Text
         } else if theirs_taken.is_empty() {
             extend(&mut merged.body, Some(ours_lines));
         } else {
-            conflict(&mut merged, ours_lines, theirs_lines, labels);
+            conflict(&mut merged, ours_lines, theirs_lines, labels, budget);
         }
     }
     extend(&mut merged.body, base.get(copied..));
     merged
 }
 
-fn changes(base: &[&[u8]], side: &[&[u8]]) -> Vec<Change> {
+fn changes(base: &[&[u8]], side: &[&[u8]], budget: &mut usize) -> Vec<Change> {
     let mut changes: Vec<Change> = Vec::new();
     let (mut at_base, mut at_side) = (0usize, 0usize);
     let mut open = false;
-    for kind in diff::edits(base, side) {
+    for kind in diff::edits_within(base, side, budget) {
         if kind == LineKind::Context {
             open = false;
         } else if !open {
@@ -149,10 +161,16 @@ fn side_lines<'a>(
     side.get(start..end).unwrap_or_default()
 }
 
-fn conflict(merged: &mut TextMerge, ours: &[&[u8]], theirs: &[&[u8]], labels: Labels<'_>) {
+fn conflict(
+    merged: &mut TextMerge,
+    ours: &[&[u8]],
+    theirs: &[&[u8]],
+    labels: Labels<'_>,
+    budget: &mut usize,
+) {
     let out = &mut merged.body;
     let mut copied = 0;
-    for change in changes(ours, theirs) {
+    for change in changes(ours, theirs, budget) {
         extend(out, ours.get(copied..change.base.start));
         marker(out, "<<<<<<<", labels.ours);
         terminated(out, ours.get(change.base.clone()));

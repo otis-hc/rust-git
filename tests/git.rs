@@ -518,6 +518,7 @@ fn diffs_apply_with_git_and_blame_matches_it() -> Result {
             edit_notes(&repo)?;
             git(&repo, &["add", "-A"], b"")?;
             git(&repo, &["commit", "-qm", "notes"], b"")?;
+            commit_random(&repo, rand::random_range(0..3))?;
         }
         edit_notes(&repo)?;
         std::fs::rename(repo.join("sub/shared"), repo.join("moved"))?;
