@@ -38,6 +38,10 @@ impl Commit {
     /// `committer`, in git's order, so history reads as git reads it.
     #[must_use]
     pub fn parse(body: &[u8]) -> Option<Self> {
+        // Git's fsck refuses a NUL anywhere in a commit, message included.
+        if body.contains(&0) {
+            return None;
+        }
         let (headers, message) = split_message(body)?;
         let mut lines = headers.split(|byte| *byte == b'\n').peekable();
         let tree = Oid::from_hex(lines.next()?.strip_prefix(b"tree ")?)?;

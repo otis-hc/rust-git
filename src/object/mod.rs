@@ -209,11 +209,35 @@ fn header(line: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((line.get(..space)?, line.get(space.checked_add(1)?..)?))
 }
 
-/// The headers and the message, split at the first blank line.
+/// The headers and the message, split at the first blank line. As in git's fsck, the headers
+/// hold no NUL, and without a blank line the message is empty if the last header ends its line.
 fn split_message(body: &[u8]) -> Option<(&[u8], &[u8])> {
-    if body.contains(&0) {
-        return None;
+    let (headers, message) = match body.windows(2).position(|pair| pair == b"\n\n") {
+        Some(split) => (body.get(..split)?, body.get(split.checked_add(2)?..)?),
+        None => (body.strip_suffix(b"\n")?, &[][..]),
+    };
+    (!headers.contains(&0)).then_some((headers, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bodies_parse_as_git_fsck_takes_them() {
+        let id = Oid::Sha256(rand::random());
+        let who = "A <a@b> 0 +0000";
+        let commit = format!("tree {id}\nauthor {who}\ncommitter {who}\n");
+        let tag = format!("object {id}\ntype commit\ntag v1\ntagger {who}\n");
+        let mut message = vec![b'\n'];
+        message.extend(rand::random::<[u8; 16]>());
+        message.push(0);
+        let with_message = |headers: &str| [headers.as_bytes(), &message].concat();
+
+        assert!(Commit::parse(commit.as_bytes()).is_some_and(|commit| commit.message.is_empty()));
+        assert!(Tag::parse(tag.as_bytes()).is_some());
+        assert!(Commit::parse(commit.trim_end().as_bytes()).is_none());
+        assert!(Tag::parse(&with_message(&tag)).is_some());
+        assert!(Commit::parse(&with_message(&commit)).is_none());
     }
-    let split = body.windows(2).position(|pair| pair == b"\n\n")?;
-    Some((body.get(..split)?, body.get(split.checked_add(2)?..)?))
 }

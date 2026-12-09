@@ -10,6 +10,23 @@ compatible.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
+### Changed
+
+- **Breaking:** `TachyonStore` moves to tachyon-db 0.3, whose `Db` and `WriteTxn` its API
+  takes. The file format and this crate's rows are unchanged, so existing databases open
+  as they are.
+- glomar, the default hashing backend, moves to 0.5.
+
+### Fixed
+
+- `PushCommands` waited for a pack after a shallow clone's push that only deletes refs: the
+  client names its shallow commits first, which looked like an update.
+- A commit or tag with no message and no blank line after its headers didn't parse, though
+  git's fsck accepts it, so pushes and walks of histories holding one failed.
+- A tag whose message held a NUL byte didn't parse; git refuses that only in commits.
+
 ## [0.2.1] - 2026-11-30
 
 ### Fixed

@@ -231,11 +231,13 @@ impl PushCommands {
             let mut next = rest;
             match pkt_line::decode(&mut next) {
                 Ok(Some(Packet::Flush)) if next.is_empty() => return true,
+                // A shallow client names its shallow commits even when it only deletes.
                 Ok(Some(Packet::Data(command)))
-                    if command
-                        .split(|byte| *byte == b' ')
-                        .nth(1)
-                        .is_some_and(is_null_hex) =>
+                    if command.starts_with(b"shallow ")
+                        || command
+                            .split(|byte| *byte == b' ')
+                            .nth(1)
+                            .is_some_and(is_null_hex) =>
                 {
                     rest = next;
                 }
@@ -250,5 +252,30 @@ impl PushCommands {
         let parsed = self.partial.len().saturating_sub(rest.len());
         self.partial.drain(..parsed);
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ObjectFormat;
+
+    #[test]
+    fn shallow_clients_deleting_refs_send_no_pack() -> Result<()> {
+        let null = ObjectFormat::Sha1.null();
+        let request = |new: Oid| -> Result<Vec<u8>> {
+            let mut out = Vec::new();
+            let shallow = format!("shallow {}\n", Oid::Sha1(rand::random()));
+            pkt_line::encode(shallow.as_bytes(), &mut out)?;
+            let old = Oid::Sha1(rand::random());
+            let command = format!("{old} {new} refs/heads/gone\0report-status\n");
+            pkt_line::encode(command.as_bytes(), &mut out)?;
+            pkt_line::flush(&mut out);
+            Ok(out)
+        };
+        assert!(PushCommands::default().complete_without_pack(&request(null)?));
+        let update = request(Oid::Sha1(rand::random()))?;
+        assert!(!PushCommands::default().complete_without_pack(&update));
+        Ok(())
     }
 }
