@@ -30,7 +30,7 @@ use crate::{Error, ObjectFormat, Oid, Result, pkt_line, walk};
 
 const AGENT: &str = concat!("agent=rust-git/", env!("CARGO_PKG_VERSION"));
 const UPLOAD_CAPABILITIES: &str = "multi_ack_detailed side-band-64k thin-pack ofs-delta \
-    no-progress shallow deepen-since deepen-not deepen-relative";
+    no-progress include-tag shallow deepen-since deepen-not deepen-relative";
 const RECEIVE_CAPABILITIES: &str = "report-status report-status-v2 delete-refs atomic ofs-delta";
 /// Most object ids or ref updates one request may carry.
 const MAX_REQUEST_IDS: usize = 65_536;
@@ -67,7 +67,9 @@ impl Advertisement {
         let mut refs = Vec::new();
         for (name, oid) in store.refs().await? {
             let peeled = match store.info(oid).await?.map(|info| info.kind) {
-                Some(ObjectKind::Tag) => walk::peel(store, oid).await?.map(|(peeled, _)| peeled),
+                Some(ObjectKind::Tag) => {
+                    walk::peel_ref(store, oid).await?.map(|(peeled, _)| peeled)
+                }
                 _ => None,
             };
             refs.push(AdvertisedRef { name, oid, peeled });

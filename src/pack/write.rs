@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{
     Shallow, write_entry_header, write_header, write_ofs_delta_header, write_ref_delta_header,
@@ -6,10 +6,10 @@ use super::{
 use crate::crypto::Checksum;
 use crate::object::{self, Object, ObjectKind, Tag, TreeMode, parse_tree};
 use crate::store::{Store, Stored};
-use crate::walk::History;
+use crate::walk::{self, History};
 use crate::{Error, ObjectFormat, Oid, Result, pkt_line};
 
-/// How much pack data [`PackStream::next`] gathers before returning it.
+/// Most pack data [`PackStream::next`] returns at once, before framing and the checksum.
 const CHUNK: usize = 64 * 1024;
 
 /// How a [`PackStream`] writes its pack.
@@ -24,6 +24,18 @@ pub struct PackOptions {
     pub sideband: bool,
     /// Most objects the pack may hold.
     pub limit: usize,
+    /// Which annotated tags the pack holds besides those wanted.
+    pub tags: Tags,
+}
+
+/// Which annotated tags a [`PackStream`] holds besides those wanted and those they name.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Tags {
+    /// No others.
+    #[default]
+    Wanted,
+    /// Also those under `refs/tags/` that peel to an object the pack holds (`include-tag`).
+    Included,
 }
 
 impl Default for PackOptions {
@@ -33,12 +45,14 @@ impl Default for PackOptions {
             ofs_delta: true,
             sideband: false,
             limit: crate::Limits::default().objects,
+            tags: Tags::Wanted,
         }
     }
 }
 
 /// A pack of everything reachable from some tips but not from what the receiver has, produced
-/// a chunk at a time so it never sits whole in memory.
+/// a chunk at a time so it never sits whole in memory. Besides the chunk, it holds the one
+/// object it is writing.
 ///
 /// Objects the store keeps packed are copied without recompressing; a delta whose base the
 /// receiver won't have is rebuilt and sent whole.
@@ -51,7 +65,12 @@ pub struct PackStream<'s, S> {
     listed: HashSet<Oid>,
     receiver_has: HashSet<Oid>,
     offsets: HashMap<Oid, u64>,
-    written: u64,
+    /// Bytes not yet returned: the header, then each object's entry header and data.
+    queued: VecDeque<Vec<u8>>,
+    /// How much of the front of `queued` was returned.
+    taken: usize,
+    /// Where the next object starts.
+    end: u64,
     checksum: Option<Checksum>,
 }
 
@@ -73,27 +92,18 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
         options: PackOptions,
     ) -> Result<Self> {
         let limit = options.limit;
-        let mut objects = Vec::new();
-        let mut listed = HashSet::new();
+        let (tags, ends) = walk::peel_all(store, wants, limit).await?;
+        let mut listed: HashSet<Oid> = tags.iter().copied().collect();
+        let mut objects = tags;
         let (mut want_commits, mut want_trees) = (Vec::new(), Vec::new());
-        for want in wants {
-            let mut oid = *want;
-            loop {
-                match store.info(oid).await?.map(|info| info.kind) {
-                    Some(ObjectKind::Commit) => break want_commits.push(oid),
-                    Some(ObjectKind::Tree) => break want_trees.push(oid),
-                    Some(kind @ (ObjectKind::Tag | ObjectKind::Blob)) => {
-                        if !listed.insert(oid) {
-                            break;
-                        }
+        for (oid, kind) in ends {
+            match kind {
+                ObjectKind::Commit => want_commits.push(oid),
+                ObjectKind::Tree => want_trees.push(oid),
+                ObjectKind::Blob | ObjectKind::Tag => {
+                    if listed.insert(oid) {
                         objects.push(oid);
-                        if kind == ObjectKind::Blob {
-                            break;
-                        }
-                        let tag = store.read(oid).await?.ok_or(Error::Missing(oid))?;
-                        oid = Tag::parse(&tag.body).ok_or(Error::Corrupt("tag"))?.object;
                     }
-                    None => return Err(Error::Missing(oid)),
                 }
             }
         }
@@ -113,21 +123,15 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
         }
         let history =
             History::walk(store, &want_commits, &have_commits, shallow, limit, false).await?;
-        let cut: HashSet<Oid> = shallow.boundary.iter().copied().collect();
-        // A sent commit's first parent is sent too or bounds what the receiver has, so its
-        // introduced objects add up to its whole tree; unless history is cut below it.
-        let mut introduced = HashSet::new();
+        let mut lacking = Vec::new();
         for (oid, mark) in &history.marks {
             if mark.has {
                 receiver_has.insert(*oid);
-                continue;
-            }
-            if listed.insert(*oid) {
-                objects.push(*oid);
-            }
-            match store.introduced(*oid).await? {
-                Some(oids) if !cut.contains(oid) => introduced.extend(oids),
-                _ => want_trees.push(mark.node.tree),
+            } else {
+                lacking.push((*oid, mark.node.tree));
+                if listed.insert(*oid) {
+                    objects.push(*oid);
+                }
             }
         }
         if objects.len() > limit {
@@ -139,6 +143,22 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
         for tree in boundary {
             list_tree(store, tree, &HashSet::new(), &mut receiver_has, limit).await?;
         }
+        // A sent commit's first parent is sent too or bounds what the receiver has, so its
+        // introduced objects add up to its whole tree; unless history is cut below it. All of
+        // those the receiver lacks are sent, so they count against the limit as they come.
+        let cut: HashSet<Oid> = shallow.boundary.iter().copied().collect();
+        let mut introduced = HashSet::new();
+        for (oid, tree) in lacking {
+            match store.introduced(oid).await? {
+                Some(oids) if !cut.contains(&oid) => {
+                    introduced.extend(oids.into_iter().filter(|oid| !receiver_has.contains(oid)));
+                    if introduced.len() > limit {
+                        return Err(Error::TooLarge("pack object count"));
+                    }
+                }
+                _ => want_trees.push(tree),
+            }
+        }
         for tree in want_trees {
             objects.extend(list_tree(store, tree, &receiver_has, &mut listed, limit).await?);
             if objects.len() > limit {
@@ -147,8 +167,15 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
         }
         // Last, as `list_tree` takes a listed tree to have everything below it listed too.
         for oid in introduced {
-            if !receiver_has.contains(&oid) && listed.insert(oid) {
+            if listed.insert(oid) {
                 objects.push(oid);
+            }
+        }
+        if options.tags == Tags::Included {
+            for tag in tags_onto(store, &listed, &receiver_has, limit).await? {
+                if listed.insert(tag) {
+                    objects.push(tag);
+                }
             }
         }
         if objects.len() > limit {
@@ -157,6 +184,8 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
         // Id order reads neighbouring keys together in most backends; reference deltas let a
         // pack hold its objects in any order.
         objects.sort_unstable();
+        let mut header = Vec::new();
+        write_header(objects.len(), &mut header)?;
         Ok(Self {
             store,
             options,
@@ -165,7 +194,9 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
             listed,
             receiver_has,
             offsets: HashMap::new(),
-            written: 0,
+            end: len64(header.len()),
+            queued: VecDeque::from([header]),
+            taken: 0,
             checksum: Some(Checksum::new(store.format())),
         })
     }
@@ -192,20 +223,30 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
             return Ok(None);
         };
         let mut pack = Vec::with_capacity(CHUNK);
-        if self.written == 0 {
-            write_header(self.objects.len(), &mut pack)?;
-        }
-        while pack.len() < CHUNK
-            && let Some(oid) = self.objects.get(self.position).copied()
-        {
+        loop {
+            while let Some(front) = self.queued.front() {
+                let rest = front.get(self.taken..).unwrap_or_default();
+                let room = CHUNK.saturating_sub(pack.len());
+                let take = rest.get(..room).unwrap_or(rest);
+                pack.extend_from_slice(take);
+                if take.len() < rest.len() {
+                    self.taken = self.taken.saturating_add(take.len());
+                    break;
+                }
+                self.queued.pop_front();
+                self.taken = 0;
+            }
+            if pack.len() >= CHUNK {
+                break;
+            }
+            let Some(oid) = self.objects.get(self.position).copied() else {
+                break;
+            };
             self.position = self.position.saturating_add(1);
-            let start = self.written.saturating_add(len64(pack.len()));
-            self.write_object(oid, start, &mut pack).await?;
-            self.offsets.insert(oid, start);
+            self.queue_object(oid).await?;
         }
         checksum.update(&pack);
-        self.written = self.written.saturating_add(len64(pack.len()));
-        let done = self.position >= self.objects.len();
+        let done = self.queued.is_empty() && self.position >= self.objects.len();
         if done {
             pack.extend_from_slice(checksum.finish()?.as_bytes());
         } else {
@@ -222,8 +263,11 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
         Ok(Some(framed))
     }
 
-    async fn write_object(&self, oid: Oid, start: u64, pack: &mut Vec<u8>) -> Result<()> {
-        match self.store.stored(oid).await? {
+    /// Queues object `oid`'s entry.
+    async fn queue_object(&mut self, oid: Oid) -> Result<()> {
+        let start = self.end;
+        let mut header = Vec::new();
+        let data = match self.store.stored(oid).await? {
             Some(Stored {
                 base: Some(base),
                 len,
@@ -231,8 +275,8 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
                 ..
             }) if self.options.ofs_delta && self.offsets.contains_key(&base) => {
                 let base_start = self.offsets.get(&base).copied().unwrap_or_default();
-                write_ofs_delta_header(len, start.saturating_sub(base_start), pack);
-                pack.extend_from_slice(&data);
+                write_ofs_delta_header(len, start.saturating_sub(base_start), &mut header);
+                data
             }
             Some(Stored {
                 base: Some(base),
@@ -242,8 +286,8 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
             }) if self.listed.contains(&base)
                 || (self.options.thin && self.receiver_has.contains(&base)) =>
             {
-                write_ref_delta_header(len, base, pack);
-                pack.extend_from_slice(&data);
+                write_ref_delta_header(len, base, &mut header);
+                data
             }
             Some(Stored {
                 kind,
@@ -251,17 +295,72 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
                 len,
                 data,
             }) => {
-                write_entry_header(kind, len, pack);
-                pack.extend_from_slice(&data);
+                write_entry_header(kind, len, &mut header);
+                data
             }
             _ => {
                 let object = self.store.read(oid).await?.ok_or(Error::Missing(oid))?;
-                write_entry_header(object.kind, object.body.len(), pack);
-                pack.extend_from_slice(&object::compress(&object.body));
+                write_entry_header(object.kind, object.body.len(), &mut header);
+                object::compress(&object.body)
             }
-        }
+        };
+        let len = len64(header.len()).saturating_add(len64(data.len()));
+        self.end = self.end.saturating_add(len);
+        self.offsets.insert(oid, start);
+        self.queued.extend([header, data]);
         Ok(())
     }
+}
+
+/// The annotated tags under `refs/tags/`, and those they name in turn, that peel to an object
+/// of `listed`, as `git pack-objects --include-tag` adds them. Chains share the tags they read,
+/// which count against `limit`.
+///
+/// # Errors
+///
+/// [`Error::TooLarge`] past `limit` tags, [`Error::Corrupt`] for a broken tag, and backend
+/// failures.
+async fn tags_onto<S: Store + Sync>(
+    store: &S,
+    listed: &HashSet<Oid>,
+    receiver_has: &HashSet<Oid>,
+    limit: usize,
+) -> Result<Vec<Oid>> {
+    // Each tag read, with the object its chain ends at, or `None` if one on the way is missing.
+    let mut ends: HashMap<Oid, Option<Oid>> = HashMap::new();
+    let mut found = Vec::new();
+    for (name, start) in store.refs().await? {
+        if !name.starts_with("refs/tags/")
+            || listed.contains(&start)
+            || receiver_has.contains(&start)
+        {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut oid = start;
+        let end = loop {
+            if let Some(end) = ends.get(&oid) {
+                break *end;
+            }
+            match store.info(oid).await?.map(|info| info.kind) {
+                Some(ObjectKind::Tag) => {
+                    if ends.len().saturating_add(chain.len()) >= limit {
+                        return Err(Error::TooLarge("tag chain"));
+                    }
+                    chain.push(oid);
+                    let body = read(store, oid, ObjectKind::Tag).await?;
+                    oid = Tag::parse(&body).ok_or(Error::Corrupt("tag"))?.object;
+                }
+                Some(_) => break Some(oid),
+                None => break None,
+            }
+        };
+        if end.is_some_and(|end| listed.contains(&end)) {
+            found.extend_from_slice(&chain);
+        }
+        ends.extend(chain.into_iter().map(|tag| (tag, end)));
+    }
+    Ok(found)
 }
 
 fn len64(len: usize) -> u64 {

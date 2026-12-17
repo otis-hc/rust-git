@@ -1,10 +1,8 @@
 //! ZIP per PKWARE's APPNOTE 6.3.10, with stored entries.
 
 use super::Entry;
+use crate::crypto::CRC32;
 use crate::{Error, Result};
-
-static CRC32: crc_turbo_rs::Crc<u32> =
-    crc_turbo_rs::Crc::new(&crc_turbo_rs::catalogue::CRC_32_ISO_HDLC);
 
 const LOCAL_HEADER: u64 = 30;
 const CENTRAL_HEADER: u64 = 46;

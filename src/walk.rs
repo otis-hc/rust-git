@@ -7,8 +7,8 @@ use crate::pack::Shallow;
 use crate::store::{CommitNode, Store};
 use crate::{Error, Oid, Result};
 
-/// Most annotated tags followed to reach a non-tag.
-const MAX_TAG_CHAIN: usize = 16;
+/// Most annotated tags [`peel`] follows to reach a non-tag.
+pub(crate) const MAX_TAGS: usize = 15;
 /// Most bytes of paths one tree walk builds, as shared subtrees can repeat long names.
 pub(crate) const MAX_PATH_BYTES: usize = 1 << 30;
 
@@ -58,19 +58,63 @@ async fn commit_node<S: Store + Sync>(store: &S, oid: Oid) -> Result<CommitNode>
 ///
 /// # Errors
 ///
-/// [`Error::Corrupt`] for a broken tag, or [`Error::TooLarge`] past 16 nested tags.
-pub async fn peel<S: Store + Sync>(store: &S, mut oid: Oid) -> Result<Option<(Oid, ObjectKind)>> {
-    for _ in 0..MAX_TAG_CHAIN {
-        match store.info(oid).await?.map(|info| info.kind) {
-            Some(ObjectKind::Tag) => {
-                let body = read_kind(store, oid, ObjectKind::Tag).await?;
-                oid = Tag::parse(&body).ok_or(Error::Corrupt("tag"))?.object;
+/// [`Error::Corrupt`] for a broken tag, or [`Error::TooLarge`] for 16 or more nested tags.
+pub async fn peel<S: Store + Sync>(store: &S, oid: Oid) -> Result<Option<(Oid, ObjectKind)>> {
+    match peel_all(store, &[oid], MAX_TAGS).await {
+        Ok((_, ends)) => Ok(ends.first().copied()),
+        Err(Error::Missing(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Follows annotated tags from each of `oids` to the objects they end at, reading each object
+/// once however many chains share it. Returns the tags passed and the objects reached, with
+/// their kinds. Packs and shallow cuts both peel through it, so they agree on every want.
+///
+/// # Errors
+///
+/// [`Error::Missing`] for a missing object on the way, [`Error::TooLarge`] past `max_tags`
+/// tags, and [`Error::Corrupt`] for a broken tag.
+pub(crate) async fn peel_all<S: Store + Sync>(
+    store: &S,
+    oids: &[Oid],
+    max_tags: usize,
+) -> Result<(Vec<Oid>, Vec<(Oid, ObjectKind)>)> {
+    let mut seen = HashSet::new();
+    let (mut tags, mut ends) = (Vec::new(), Vec::new());
+    for start in oids {
+        let mut oid = *start;
+        while seen.insert(oid) {
+            match store.info(oid).await?.map(|info| info.kind) {
+                Some(ObjectKind::Tag) => {
+                    if tags.len() >= max_tags {
+                        return Err(Error::TooLarge("tag chain"));
+                    }
+                    tags.push(oid);
+                    let body = read_kind(store, oid, ObjectKind::Tag).await?;
+                    oid = Tag::parse(&body).ok_or(Error::Corrupt("tag"))?.object;
+                }
+                Some(kind) => {
+                    ends.push((oid, kind));
+                    break;
+                }
+                None => return Err(Error::Missing(oid)),
             }
-            Some(kind) => return Ok(Some((oid, kind))),
-            None => return Ok(None),
         }
     }
-    Err(Error::TooLarge("tag chain"))
+    Ok((tags, ends))
+}
+
+/// [`peel`], taking a chain too deep to follow as naming nothing. Peers can push or send one,
+/// and it must not break serving or fetching every other ref.
+pub(crate) async fn peel_ref<S: Store + Sync>(
+    store: &S,
+    oid: Oid,
+) -> Result<Option<(Oid, ObjectKind)>> {
+    match peel(store, oid).await {
+        Err(Error::TooLarge(_)) => Ok(None),
+        peeled => peeled,
+    }
 }
 
 /// The object a revision names: `HEAD`, a full ref name, a branch or tag name, or a full
@@ -525,17 +569,12 @@ impl History {
         let mut history = Self::default();
         for (oids, has) in [(haves, true), (wants, false)] {
             for oid in oids {
-                history.push(store, *oid, has).await?;
+                history.push(store, *oid, has, limit).await?;
             }
         }
-        let mut visited = 0usize;
         while (history.lacking > 0 || (exact && history.unindexed_queued()))
             && let Some((_, _, oid)) = history.queue.pop()
         {
-            visited = visited.saturating_add(1);
-            if visited > limit {
-                return Err(Error::TooLarge("history"));
-            }
             let mark = history.marks.get_mut(&oid).ok_or(Error::Missing(oid))?;
             mark.queued = false;
             let has = mark.has;
@@ -546,15 +585,22 @@ impl History {
                 continue;
             }
             for parent in mark.node.parents.clone() {
-                history.push(store, parent, has).await?;
+                history.push(store, parent, has, limit).await?;
             }
         }
         Ok(history)
     }
 
     /// Queues `oid` unless it was seen; a commit found to be had once walked as lacking is
-    /// queued again so its history learns that too.
-    async fn push<S: Store + Sync>(&mut self, store: &S, oid: Oid, has: bool) -> Result<()> {
+    /// queued again so its history learns that too. Each commit is queued at most twice, so
+    /// bounding those read bounds the queue too.
+    async fn push<S: Store + Sync>(
+        &mut self,
+        store: &S,
+        oid: Oid,
+        has: bool,
+        limit: usize,
+    ) -> Result<()> {
         if let Some(mark) = self.marks.get_mut(&oid) {
             if has && !mark.has {
                 mark.has = true;
@@ -575,6 +621,9 @@ impl History {
                 Err(Error::Missing(oid))
             };
         };
+        if self.marks.len() >= limit {
+            return Err(Error::TooLarge("history"));
+        }
         if !has {
             self.lacking = self.lacking.saturating_add(1);
         }

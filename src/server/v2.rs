@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::upload::{ShallowArgs, unique};
 use super::{AGENT, Advertisement, MAX_REQUEST_IDS, oid_field};
-use crate::pack::PackOptions;
+use crate::pack::{PackOptions, Tags};
 use crate::pkt_line::{self, Packet};
 use crate::refs::valid_ref_name;
 use crate::server::PackRequest;
@@ -286,8 +286,9 @@ impl CommandSession {
                 b"thin-pack" => options.thin = true,
                 b"ofs-delta" => options.ofs_delta = true,
                 b"wait-for-done" => wait_for_done = true,
-                // Progress is never sent, and tags are fetched by wanting them.
-                b"no-progress" | b"include-tag" => {}
+                b"include-tag" => options.tags = Tags::Included,
+                // Progress is never sent.
+                b"no-progress" => {}
                 arg if arg.starts_with(b"want ") => {
                     let oid = oid_field(arg, b"want ").ok_or(Error::Invalid("want"))?;
                     if !self.advertised.contains(&oid) {

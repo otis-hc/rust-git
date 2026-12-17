@@ -1,5 +1,6 @@
 //! Interoperability with the `git` binary, which must be on `PATH`.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -11,6 +12,8 @@ use std::process::{Command, Stdio};
 use rust_git::archive::{Archive, ArchiveFormat, ArchiveOptions};
 use rust_git::blame::blame;
 use rust_git::client::{FetchResponse, Push, Remote, fetch_request};
+#[cfg(feature = "tachyon-db")]
+use rust_git::gc;
 use rust_git::merge::{self, Labels, Picked};
 use rust_git::object::{Commit, Identity, ObjectKind, TreeEntry, TreeMode, encode_tree};
 use rust_git::pack::Deepen;
@@ -126,15 +129,15 @@ fn new_repo(scratch: &Scratch, name: &str, format: ObjectFormat, bare: bool) -> 
 trait Backend: Clone + Send + 'static {
     type Snapshot: Store + Sync;
     type Txn: Transaction + Send;
-    fn snapshot(&self) -> Self::Snapshot;
+    fn snapshot(&self) -> Result<Self::Snapshot>;
     fn begin(&self) -> Result<Self::Txn>;
 }
 
 impl Backend for MemoryStore {
     type Snapshot = Self;
     type Txn = rust_git::store::MemoryTransaction;
-    fn snapshot(&self) -> Self {
-        self.clone()
+    fn snapshot(&self) -> Result<Self> {
+        Ok(self.clone())
     }
     fn begin(&self) -> Result<Self::Txn> {
         Ok(Self::begin(self))
@@ -145,8 +148,8 @@ impl Backend for MemoryStore {
 impl Backend for TachyonStore {
     type Snapshot = TachyonSnapshot;
     type Txn = TachyonTransaction;
-    fn snapshot(&self) -> TachyonSnapshot {
-        Self::snapshot(self)
+    fn snapshot(&self) -> Result<TachyonSnapshot> {
+        Ok(Self::snapshot(self)?)
     }
     fn begin(&self) -> Result<TachyonTransaction> {
         Ok(Self::begin(self)?)
@@ -192,7 +195,7 @@ fn respond<B: Backend>(backend: &B, stream: TcpStream) -> Result {
         body = server::gunzip(&body, 8 << 20)?;
     }
 
-    let store = &backend.snapshot();
+    let store = &backend.snapshot()?;
     let txn = if target.contains("/git-receive-pack ") {
         Some(backend.begin()?)
     } else {
@@ -345,7 +348,7 @@ fn serve_git<B: Backend>(backend: &B, format: ObjectFormat, version: &str) -> Re
     commit_random(&origin, 5)?;
     git(&origin, &["tag", "-am", "release", "v1"], b"")?;
     git(&origin, &["push", "-q", &url, "main", "v1"], b"")?;
-    let refs = block_on(backend.snapshot().refs())?;
+    let refs = block_on(backend.snapshot()?.refs())?;
     assert_eq!(
         refs.get("refs/heads/main"),
         Some(&rev_parse(&origin, "main")?)
@@ -403,13 +406,13 @@ fn serve_git<B: Backend>(backend: &B, format: ObjectFormat, version: &str) -> Re
         pack: None,
     };
     assert!(!block_on(receive(backend.begin()?, &stale, Limits::default()))?.is_ok());
-    let refs = block_on(backend.snapshot().refs())?;
+    let refs = block_on(backend.snapshot()?.refs())?;
     assert_eq!(
         refs.get("refs/heads/main"),
         Some(&rev_parse(&origin, "main")?)
     );
     git(&origin, &["push", "-q", &url, ":refs/tags/v1"], b"")?;
-    assert!(!block_on(backend.snapshot().refs())?.contains_key("refs/tags/v1"));
+    assert!(!block_on(backend.snapshot()?.refs())?.contains_key("refs/tags/v1"));
     Ok(())
 }
 
@@ -470,7 +473,7 @@ fn our_client_fetches_from_and_pushes_to_git() -> Result {
             new: Some(blob.1),
         };
         let request = block_on(async {
-            let push = Push::new(&store, &remote, &[update], &shallow).await?;
+            let push = Push::new(&store, &remote, std::slice::from_ref(&update), &shallow).await?;
             let mut request = push.commands;
             if let Some(mut pack) = push.pack {
                 while let Some(chunk) = pack.next().await? {
@@ -480,7 +483,7 @@ fn our_client_fetches_from_and_pushes_to_git() -> Result {
             Ok::<_, rust_git::Error>(request)
         })?;
         let report = git(&source, &["receive-pack", "--stateless-rpc", "."], &request)?;
-        assert!(Report::parse(&report)?.is_ok());
+        assert!(Report::parse(&report)?.confirms(&[update]));
         git(&source, &["fsck", "--strict"], b"")?;
         assert_eq!(rev_parse(&source, "refs/heads/ours")?, blob.1);
     }
@@ -696,9 +699,12 @@ fn archives_extract_like_git_archive() -> Result {
     Ok(())
 }
 
+/// Points `main` back past commits whose objects git's pack made the delta bases of older ones,
+/// then collects: exactly what `main` reaches stays, rebuilt whole where its base went, as a
+/// base kept would lack the objects it links to.
 #[test]
 #[cfg(feature = "tachyon-db")]
-fn removing_objects_keeps_the_delta_bases_of_the_rest() -> Result {
+fn collecting_leaves_no_delta_base_behind() -> Result {
     let scratch = Scratch::new()?;
     for format in FORMATS {
         let dir = new_repo(&scratch, format.name(), format, false)?;
@@ -712,23 +718,98 @@ fn removing_objects_keeps_the_delta_bases_of_the_rest() -> Result {
         let store = TachyonStore::open(&db, repo)?.ok_or("repository missing")?;
         let mut txn = store.begin()?;
         block_on(pack::ingest(&mut txn, &pack, Limits::default(), &[]))?;
-        let all = block_on(txn.objects())?;
-        let mut delta = None;
-        for oid in &all {
-            if block_on(txn.stored(*oid))?.is_some_and(|stored| stored.base.is_some()) {
-                delta = Some(*oid);
-            }
+        let main = RefUpdate {
+            name: "refs/heads/main".into(),
+            old: None,
+            new: Some(rev_parse(&dir, "HEAD~4")?),
+        };
+        assert!(block_on(txn.update_refs(&[main]))?);
+        let live = block_on(gc::live(&txn, &[], &[]))?;
+        let mut orphaned = false;
+        for oid in &live {
+            let base = block_on(txn.stored(*oid))?.and_then(|stored| stored.base);
+            orphaned |= base.is_some_and(|base| !live.contains(&base));
         }
-        let delta = delta.ok_or("no stored delta")?;
-        let doomed: Vec<Oid> = all.iter().copied().filter(|oid| *oid != delta).collect();
-        let removed = block_on(txn.remove_objects(&doomed))?;
-        block_on(txn.finish())?;
+        assert!(orphaned, "no delta on an object to collect");
+        block_on(gc::collect(txn, &[], &[]))?;
 
-        let snapshot = store.snapshot();
-        let left = block_on(snapshot.objects())?;
-        assert_eq!(left.len() + removed, all.len());
-        assert!(left.len() > 1 && left.contains(&delta));
-        assert!(block_on(snapshot.read(delta))?.is_some());
+        let snapshot = store.snapshot()?;
+        let left: HashSet<Oid> = block_on(snapshot.objects())?.into_iter().collect();
+        assert_eq!(left, live);
+        for oid in left {
+            assert!(block_on(snapshot.read(oid))?.is_some());
+            assert!(block_on(snapshot.stored(oid))?.is_some());
+        }
+    }
+    Ok(())
+}
+
+/// The ids of the objects in a pack that isn't thin.
+fn pack_oids(format: ObjectFormat, data: &[u8]) -> Result<HashSet<Oid>> {
+    let mut decoder = pack::PackDecoder::new(format, data, Limits::default())?;
+    let mut oids = HashSet::new();
+    loop {
+        match decoder.step()? {
+            pack::Step::Entry(entry) => oids.insert(entry.oid()),
+            pack::Step::NeedBase(oid) => return Err(format!("thin pack, missing {oid}").into()),
+            pack::Step::Done => return Ok(oids),
+        };
+    }
+}
+
+/// With `include-tag`, a pack of `main` holds the tags of a chain onto it deeper than
+/// `walk::peel` follows, as git's does.
+#[test]
+fn include_tag_packs_what_git_does() -> Result {
+    let scratch = Scratch::new()?;
+    for format in FORMATS {
+        let dir = new_repo(&scratch, format.name(), format, false)?;
+        commit_random(&dir, 1)?;
+        let mut outer = "main".to_owned();
+        for depth in 0..rand::random_range(16..40) {
+            let tag = format!("t{depth}");
+            git(&dir, &["tag", "-am", "nested", &tag, &outer], b"")?;
+            if depth > 0 {
+                git(&dir, &["tag", "-d", &outer], b"")?;
+            }
+            outer = tag;
+        }
+        let main = rev_parse(&dir, "main")?;
+        let outer = (format!("refs/tags/{outer}"), rev_parse(&dir, &outer)?);
+        let theirs = git(
+            &dir,
+            &["pack-objects", "--stdout", "--revs", "--include-tag"],
+            format!("{main}\n").as_bytes(),
+        )?;
+
+        let store = MemoryStore::new(format);
+        let mut txn = store.begin();
+        let all = git(&dir, &["pack-objects", "--stdout", "--all"], b"")?;
+        block_on(pack::ingest(&mut txn, &all, Limits::default(), &[]))?;
+        let updates =
+            [("refs/heads/main".to_owned(), main), outer.clone()].map(|(name, oid)| RefUpdate {
+                name,
+                old: None,
+                new: Some(oid),
+            });
+        assert!(block_on(txn.update_refs(&updates))?);
+        block_on(txn.finish())?;
+        let options = pack::PackOptions {
+            tags: pack::Tags::Included,
+            ..pack::PackOptions::default()
+        };
+        let ours = block_on(async {
+            let shallow = pack::Shallow::default();
+            let mut stream = pack::PackStream::new(&store, &[main], &[], &shallow, options).await?;
+            let mut data = Vec::new();
+            while let Some(chunk) = stream.next().await? {
+                data.extend(chunk);
+            }
+            Ok::<_, rust_git::Error>(data)
+        })?;
+        let ours = pack_oids(format, &ours)?;
+        assert!(ours.contains(&outer.1));
+        assert_eq!(ours, pack_oids(format, &theirs)?);
     }
     Ok(())
 }

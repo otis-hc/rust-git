@@ -201,7 +201,7 @@ impl Fixture {
     }
 
     fn tree(&self, commit: Oid) -> Result<Oid> {
-        let object = block_on(self.store.snapshot().read(commit))?.ok_or("commit missing")?;
+        let object = block_on(self.store.snapshot()?.read(commit))?.ok_or("commit missing")?;
         Ok(Commit::parse(&object.body).ok_or("corrupt commit")?.tree)
     }
 }
@@ -210,7 +210,7 @@ impl Fixture {
 fn upload_pack(c: &mut Criterion, name: &str, fixture: &Fixture, haves: &[Oid]) -> Result {
     let ours = {
         let advertisement =
-            block_on(Advertisement::load(&fixture.store.snapshot()))?.upload_pack(false)?;
+            block_on(Advertisement::load(&fixture.store.snapshot()?))?.upload_pack(false)?;
         fetch_request(
             &Remote::parse(&advertisement)?,
             &[fixture.main],
@@ -236,7 +236,7 @@ fn upload_pack(c: &mut Criterion, name: &str, fixture: &Fixture, haves: &[Oid]) 
         .ok_or("nothing to fetch")?
     };
     let serve = || {
-        let store = &fixture.store.snapshot();
+        let store = &fixture.store.snapshot()?;
         block_on(async {
             let advertisement = Advertisement::load(store).await?;
             let mut session = UploadSession::new(&advertisement);
@@ -285,7 +285,7 @@ fn push(c: &mut Criterion, fixture: &Fixture) -> Result {
     };
     let remote = Remote::parse(&advertisement)?;
     // git's own pack, with its deltas, as a git client would push.
-    let snapshot = &fixture.store.snapshot();
+    let snapshot = &fixture.store.snapshot()?;
     let mut request = block_on(Push::new(snapshot, &remote, &[update], &[]))?.commands;
     request.extend_from_slice(&fixture.pack);
     let parsed = PushRequest::parse(&request)?;
@@ -327,7 +327,7 @@ fn push(c: &mut Criterion, fixture: &Fixture) -> Result {
 /// Every commit of `main`, newest first, optionally only those changing `path`.
 fn log(c: &mut Criterion, name: &str, fixture: &Fixture, path: Option<&str>) -> Result {
     let walk = || {
-        let store = &fixture.store.snapshot();
+        let store = &fixture.store.snapshot()?;
         block_on(async {
             let mut log = Log::new(store, &[fixture.main]).await?;
             if let Some(path) = path {
@@ -359,7 +359,7 @@ fn log(c: &mut Criterion, name: &str, fixture: &Fixture, path: Option<&str>) -> 
 fn diff(c: &mut Criterion, fixture: &Fixture) -> Result {
     let (old, new) = (fixture.tree(fixture.behind)?, fixture.tree(fixture.main)?);
     let patch = || {
-        let store = &fixture.store.snapshot();
+        let store = &fixture.store.snapshot()?;
         let body = |side: Option<(Oid, TreeMode)>| async move {
             Ok::<_, Error>(match side {
                 Some((oid, _)) => store.read(oid).await?.ok_or(Error::Missing(oid))?.body,
@@ -394,7 +394,7 @@ fn diff(c: &mut Criterion, fixture: &Fixture) -> Result {
 fn blame_notes(c: &mut Criterion, fixture: &Fixture) -> Result {
     let ours = || {
         block_on(blame(
-            &fixture.store.snapshot(),
+            &fixture.store.snapshot()?,
             fixture.main,
             NOTES,
             COMMITS,
@@ -422,7 +422,7 @@ fn blame_notes(c: &mut Criterion, fixture: &Fixture) -> Result {
 fn archive(c: &mut Criterion, fixture: &Fixture) -> Result {
     let tree = fixture.tree(fixture.main)?;
     let ours = || {
-        let store = &fixture.store.snapshot();
+        let store = &fixture.store.snapshot()?;
         block_on(async {
             let options = ArchiveOptions::new(ArchiveFormat::Tar);
             let mut archive = Archive::new(store, tree, options).await?;

@@ -8,7 +8,122 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-17
+
+### Added
+
+- **Breaking:** `include-tag`, which v2 fetches accepted and ignored, so a fetch relying on it
+  missed tags. v2 now honours it and v0 advertises it: packs add the annotated tags under
+  `refs/tags/` that peel to an object they hold, as git does, when the new
+  `PackOptions::tags` is `pack::Tags::Included`. Chains of tags are followed to any depth,
+  reading each tag once, up to `PackOptions::limit` tags in all.
+- `Report::confirms`: whether a push report accepts each update exactly once and names no
+  other ref. `Report::is_ok` passes a report naming no refs, so a client checking only it
+  took a server that answered nothing as having applied its push.
+
+### Changed
+
+- **Breaking:** `gc::live` and `gc::collect` take the commits of a shallow repository, whose
+  parents alone may be missing, and fail with `Error::Missing` for any other missing object,
+  removing nothing. They skipped every missing object, so collecting a store that had lost a
+  commit or tree removed the history below it, which restoring that one object would have
+  repaired. `gc::collect` also documents that it has no grace period, and how to keep
+  force-pushed and deleted history recoverable.
+- **Breaking:** `TachyonStore::snapshot` returns a `Result`, and it, `begin` and
+  `TachyonTransaction::finish` fail once the handle's repository was removed, even if another
+  was created under its id since. A cached handle could read or write the later repository,
+  in its own object format, and a transaction could write rows after its repository was
+  removed, which a later one under that id would find. Each id's generation is kept in a new
+  table; repositories from before it are at generation 0.
+- **Breaking:** `TachyonStore::transaction` takes the database transaction and a repository
+  id, and finds the repository in that transaction, instead of being a method of a handle.
+  Nothing tied the transaction to the handle's database, so one under the same id and
+  generation in another database was written to, in the handle's object format.
+- **Breaking:** `Transaction::remove_objects` must remove every object it is given that
+  exists, as one kept, such as a delta base, would stay without the objects it links to.
+- `Limits` documents what memory receiving a pack takes, as measured: about 200 bytes per
+  object, and a `TachyonStore` transaction about 200 more until it commits, so the defaults
+  let one pack take several GiB.
+- Trees with a symlink that some filesystem reads as `.gitmodules` are invalid, as git's fsck
+  makes them (`gitmodulesSymlink`), so pushes and `store::write_object` refuse them. Old git
+  clients follow such a symlink out of the checkout.
+- deflate-turbo 0.3, whose compressor clears only the table entries an input of up to 2 KiB
+  used, not all of them: objects that small compress 1.5 to 5.6 times faster.
+- glomar, the default hashing backend, moves to 0.6.
+
+### Fixed
+
+- `gc::collect` on a `TachyonStore` kept the delta bases of objects it kept, but not the
+  trees, blobs and parents those bases link to. A ref update or a pushed commit naming such
+  a base was accepted, as pushes take every stored object as complete, publishing history
+  no clone could fetch. Objects left with a delta on a removed one are now rewritten whole,
+  so everything collected goes. Collect again after upgrading to remove bases kept before.
+- `TachyonSnapshot::stored` returned a row's bytes unchecked, and packs copy them without
+  rebuilding the object, so a damaged row was served, under a fresh pack checksum. Rows now
+  keep a CRC-32 of those bytes, in a new table, checked before packs copy them, as git checks
+  pack entries it reuses. Rows from before it are rebuilt and hashed instead.
+- Both stores accepted refs named as a directory of one another, such as `refs/heads/a` and
+  `refs/heads/a/b`, which git can't hold side by side, so fetching both failed in git.
+  `Transaction::update_refs` now refuses them with `Error::Invalid`, counting the batch's
+  own deletions, and `server::apply_updates` reports it.
+- `TachyonStore` left out of a commit's introduced objects a file whose id a gitlink at the
+  same path in its first parent named, so a push turning a gitlink into a file of its id made
+  clones and fetches miss the file. The index moves to a new table, so rows from before are
+  no longer read and packs walk those commits' trees instead; `TachyonStore::init` and
+  `create` drop the old table. Earlier versions, which don't read the new one, keep working
+  on the same database.
+- `MemoryStore` transactions that only added objects never conflicted with a concurrent
+  `gc::collect`, so in either finishing order an added object could name one collected, and
+  a ref to it was then accepted. Now whichever of the two finishes second fails.
+- Shallow fetches by date or excluded ref counted only the commits they sent against
+  `PackOptions::limit`, not those they reached and left out.
+- Deepening a shallow clone up to its shallow commits stopped walking at
+  `PackOptions::limit` commits and went on with those it had found, as if they were all.
+  It now fails with `Error::TooLarge`.
+- `PackStream::next` returned each object whole, however far past its 64 KiB chunks, and
+  held it twice while doing so. Chunks now stop at 64 KiB.
+- `Advertisement::load` failed for a repository with a ref to annotated tags nested 16 or
+  more deep, so pushing one such chain broke every clone and fetch. That ref is now
+  advertised unpeeled, and `client::local_haves` skips it instead of failing. Shallow cuts
+  now peel wants as packs do, up to `PackOptions::limit` tags, where they skipped such a
+  want while its pack followed it, sending its whole history to a shallow fetch.
+- A shallow fetch read each of the client's shallow commits, and queued their parents, as
+  often as it named them, and history walks serving fetches queued every parent of each
+  commit before checking it was new, so memory could grow far past `PackOptions::limit`
+  commits. Commits are now counted as they are queued, each once, and each `deepen-not` ref
+  shares one walk of tags. Objects that indexed commits introduce count against the limit as
+  they are found, not once all are gathered.
+- `Transaction::update_refs` read, for each ref a batch created, as many refs as the batch
+  deleted, so a batch of thousands of each took time quadratic in its size, holding the
+  `TachyonStore` writer meanwhile. It now reads only the refs below each created name.
+- `server::receive` stored the pack of a push with no ref updates or only deletions, objects
+  no ref could name. It now ignores that pack, as git does.
+- `PackDecoder::new` kept every entry inflated until `step` resolved it, so a push of a few
+  hundred KiB of very compressible entries held its whole expanded size, up to
+  `Limits::expanded_size`, in memory at once. Past 64 MiB, entries are now only checked when
+  the pack is read, and inflated again when resolved.
+- `PackDecoder` kept every delta base until all deltas on it were resolved, so a pack of a few
+  hundred KiB could hold up to `Limits::expanded_size` in memory at once. It now resolves
+  deltas depth first, keeps at most 64 MiB of bases, and drops the oldest past that to
+  rebuild them from the pack when they are needed again, as git's `index-pack` does. Rebuilt
+  bytes are bounded by `Limits::expanded_size` too.
+- `pack::ingest` kept every link of every pushed object until the pack ended, so a push of a
+  30 MiB tree naming 8 million absent objects took 7 s and over 800 MiB to refuse. Links
+  are now read one at a time and those already resolved checked as they come, the rest can't
+  outnumber the entries left, and such a push is refused at its first absent link.
+- Tree checks collected every entry and a set of their names, using a few times the tree's
+  size. They now stream, catching a file and a directory of one name as git's fsck does, with
+  a stack of names that could still repeat.
+- `object::compress` built a new compressor for each object, allocating and zeroing tables
+  far larger than most objects, so writing a pack of small objects spent about 300 µs on
+  each. One compressor is now kept per thread, which with deflate-turbo 0.3 brings a pack of
+  200,000 tiny objects from about a minute to under a second.
+- `PackDecoder` held 88 bytes per entry until resolved, where 64 do, so a pack of millions of
+  tiny objects takes about a fifth less memory to read.
+- Tar archives failed with `Error::TooLarge` for a time past 2242, which a ustar header can't
+  hold. The time is now clamped, as `git archive` does.
+- `Archive::new` accepted paths and prefixes starting with a drive such as `C:`, which Windows
+  extractors take as absolute.
 
 ## [0.3.0] - 2026-12-09
 

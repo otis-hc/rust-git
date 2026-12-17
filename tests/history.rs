@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 #[cfg(feature = "tachyon-db")]
 use rust_git::object;
-use rust_git::object::{Commit, Identity, ObjectKind, TreeEntry, TreeMode, encode_tree};
-use rust_git::pack::{PackDecoder, PackOptions, PackStream, Shallow, Step};
+use rust_git::object::{Commit, Identity, ObjectKind, Tag, TreeEntry, TreeMode, encode_tree};
+use rust_git::pack::{PackDecoder, PackOptions, PackStream, Shallow, Step, Tags};
 use rust_git::refs::RefUpdate;
 #[cfg(feature = "tachyon-db")]
 use rust_git::store::TachyonStore;
@@ -89,17 +89,25 @@ fn pack_objects<S: Store + Sync>(
     wants: &[Oid],
     haves: &[Oid],
 ) -> Result<HashSet<(Oid, ObjectKind)>> {
+    pack_objects_with(store, wants, haves, PackOptions::default())
+}
+
+fn pack_objects_with<S: Store + Sync>(
+    store: &S,
+    wants: &[Oid],
+    haves: &[Oid],
+    options: PackOptions,
+) -> Result<HashSet<(Oid, ObjectKind)>> {
     let pack = block_on(async {
-        let mut stream = PackStream::new(
-            store,
-            wants,
-            haves,
-            &Shallow::default(),
-            PackOptions::default(),
-        )
-        .await?;
+        let mut stream = PackStream::new(store, wants, haves, &Shallow::default(), options).await?;
         let mut pack = Vec::new();
         while let Some(chunk) = stream.next().await? {
+            // 64 KiB, and the checksum at the end.
+            assert!(
+                chunk.len() <= (64 << 10) + 32,
+                "pack chunk of {} bytes",
+                chunk.len()
+            );
             pack.extend(chunk);
         }
         Ok::<_, Error>(pack)
@@ -113,6 +121,57 @@ fn pack_objects<S: Store + Sync>(
             Step::Done => return Ok(sent),
         };
     }
+}
+
+#[test]
+fn include_tag_adds_the_tags_of_what_is_sent() -> Result<()> {
+    let store = MemoryStore::new(FORMAT);
+    let mut txn = store.begin();
+    let file = blob(&mut txn)?;
+    let (old, _) = commit(&mut txn, vec![], &[(b"f", file)])?;
+    let file = blob(&mut txn)?;
+    let (new, _) = commit(&mut txn, vec![old], &[(b"f", file)])?;
+    let mut tag = |object, kind| {
+        let tag = Tag {
+            object,
+            kind,
+            name: rand::random::<u64>().to_string(),
+            tagger: None,
+            message: String::new(),
+        };
+        block_on(write_object(&mut txn, ObjectKind::Tag, &tag.to_bytes()))
+    };
+    let on_old = tag(old, ObjectKind::Commit)?;
+    let on_new = tag(new, ObjectKind::Commit)?;
+    let outer = tag(on_new, ObjectKind::Tag)?;
+    let updates = [
+        ("refs/heads/main", new),
+        ("refs/tags/old", on_old),
+        ("refs/tags/new", outer),
+    ]
+    .map(|(name, oid)| RefUpdate {
+        name: name.into(),
+        old: None,
+        new: Some(oid),
+    });
+    assert!(block_on(txn.update_refs(&updates))?);
+    block_on(txn.finish())?;
+
+    let tags = |tags| -> Result<HashSet<Oid>> {
+        let options = PackOptions {
+            tags,
+            ..PackOptions::default()
+        };
+        let sent = pack_objects_with(&store, &[new], &[old], options)?;
+        Ok(sent
+            .into_iter()
+            .filter(|(_, kind)| *kind == ObjectKind::Tag)
+            .map(|(oid, _)| oid)
+            .collect())
+    };
+    assert_eq!(tags(Tags::Included)?, HashSet::from([on_new, outer]));
+    assert!(tags(Tags::Wanted)?.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -182,7 +241,7 @@ fn compare_stops_where_indexed_histories_meet()
     let (head, _) = commit(&mut txn, vec![base], &[])?;
     block_on(txn.finish())?;
 
-    let compare = block_on(walk::compare(&store.snapshot(), base, head, 10))?;
+    let compare = block_on(walk::compare(&store.snapshot()?, base, head, 10))?;
     assert_eq!(compare.ahead, [head]);
     assert_eq!(compare.merge_base, Some(base));
     Ok(())
@@ -237,8 +296,8 @@ fn packs_match_a_full_walk_whether_or_not_commits_are_indexed()
     let emptied = commit_on(&mut txn, vec![root], empty)?;
     let restored = commit_on(&mut txn, vec![emptied], big_tree)?;
     block_on(txn.finish())?;
-    assert!(block_on(store.snapshot().introduced(root))?.is_some());
-    assert!(block_on(store.snapshot().introduced(restored))?.is_none());
+    assert!(block_on(store.snapshot()?.introduced(root))?.is_some());
+    assert!(block_on(store.snapshot()?.introduced(restored))?.is_none());
 
     let mut history = vec![
         (root, big.clone()),
@@ -288,7 +347,7 @@ fn packs_match_a_full_walk_whether_or_not_commits_are_indexed()
         block_on(txn.finish())?;
     }
 
-    let snapshot = store.snapshot();
+    let snapshot = store.snapshot()?;
     for _ in 0..16 {
         let wants = [pick(&history)?.0];
         let haves: Vec<Oid> = (0..rand::random_range(0..3))
@@ -325,7 +384,7 @@ fn abbreviated_ids_find_only_commits() -> std::result::Result<(), Box<dyn std::e
     }
     block_on(txn.finish())?;
 
-    let snapshot = store.snapshot();
+    let snapshot = store.snapshot()?;
     let hex = commits.first().ok_or("no commits")?.to_hex();
     for len in [0, 1, 2, 3, FORMAT.hex_len()] {
         let prefix = hex.get(..len).ok_or("short id")?;
@@ -342,7 +401,8 @@ fn abbreviated_ids_find_only_commits() -> std::result::Result<(), Box<dyn std::e
 }
 
 /// Writes a shallow `main` and a `side` branch off it, deletes `side` and collects: what
-/// only `side` and an orphan held goes, while `main`, shared blobs and `keep` stay.
+/// only `side` and an orphan held goes, while `main`, shared blobs and `keep` stay. Unless
+/// told the root of `main` is shallow, its missing parent is damage, and nothing goes.
 fn collect_drops_what_no_ref_reaches<T: Transaction + Send + Sync>(
     begin: impl Fn() -> Result<T>,
 ) -> Result<()> {
@@ -351,10 +411,12 @@ fn collect_drops_what_no_ref_reaches<T: Transaction + Send + Sync>(
     let absent = Oid::from_bytes(&rand::random::<[u8; 32]>()).ok_or(Error::Invalid("id"))?;
     let shared = blob(&mut txn)?;
     let mut main = absent;
+    let mut root = None;
     for _ in 0..rand::random_range(1..6) {
         let file = blob(&mut txn)?;
         let (tip, tree) = commit(&mut txn, vec![main], &[(b"f", file), (b"g", shared)])?;
         live.extend([file, tree, tip]);
+        root.get_or_insert(tip);
         main = tip;
     }
     let kept = blob(&mut txn)?;
@@ -379,15 +441,19 @@ fn collect_drops_what_no_ref_reaches<T: Transaction + Send + Sync>(
     assert!(block_on(txn.update_refs(&created))?);
     block_on(txn.finish())?;
 
-    let mut txn = begin()?;
-    assert!(block_on(txn.update_refs(&[update(
-        "refs/heads/side",
-        Some(side),
-        None
-    )]))?);
-    assert_eq!(block_on(gc::collect(txn, &[kept]))?, garbage.len());
-    let left: HashSet<Oid> = block_on(begin()?.objects())?.into_iter().collect();
-    assert_eq!(left, live);
+    let left =
+        || -> Result<HashSet<Oid>> { Ok(block_on(begin()?.objects())?.into_iter().collect()) };
+    let before = left()?;
+    let collect = |shallow: &[Oid]| {
+        let mut txn = begin()?;
+        let deleted = update("refs/heads/side", Some(side), None);
+        assert!(block_on(txn.update_refs(&[deleted]))?);
+        block_on(gc::collect(txn, &[kept], shallow))
+    };
+    assert!(matches!(collect(&[]), Err(Error::Missing(oid)) if oid == absent));
+    assert_eq!(left()?, before);
+    assert_eq!(collect(&Vec::from_iter(root))?, garbage.len());
+    assert_eq!(left()?, live);
     Ok(())
 }
 
@@ -395,6 +461,34 @@ fn collect_drops_what_no_ref_reaches<T: Transaction + Send + Sync>(
 fn collect_drops_what_no_ref_reaches_in_memory() -> Result<()> {
     let store = MemoryStore::new(FORMAT);
     collect_drops_what_no_ref_reaches(|| Ok(store.begin()))
+}
+
+/// A commit naming an unreachable blob is written while a collection runs: whichever of the
+/// two finishes last fails, so neither the blob goes from under the commit nor the commit
+/// arrives without it.
+#[test]
+fn collecting_while_objects_arrive_leaves_none_incomplete() -> Result<()> {
+    for collect_first in [true, false] {
+        let store = MemoryStore::new(FORMAT);
+        let mut txn = store.begin();
+        let file = blob(&mut txn)?;
+        block_on(txn.finish())?;
+
+        let mut ingest = store.begin();
+        let (tip, _) = commit(&mut ingest, vec![], &[(b"f", file)])?;
+        let (collected, ingested) = if collect_first {
+            let collected = block_on(gc::collect(store.begin(), &[], &[]));
+            (collected, block_on(ingest.finish()))
+        } else {
+            let collecting = store.begin();
+            let ingested = block_on(ingest.finish());
+            (block_on(gc::collect(collecting, &[], &[])), ingested)
+        };
+        assert_ne!(collected.is_ok(), ingested.is_ok());
+        let has = |oid| -> Result<bool> { Ok(block_on(store.info(oid))?.is_some()) };
+        assert_eq!(has(tip)?, has(file)?);
+    }
+    Ok(())
 }
 
 #[cfg(feature = "tachyon-db")]
@@ -407,5 +501,83 @@ fn collect_drops_what_no_ref_reaches_in_tachyon()
     tx.commit()?;
     let store = TachyonStore::open(&db, repo)?.ok_or("repository missing")?;
     collect_drops_what_no_ref_reaches(|| store.begin())?;
+    Ok(())
+}
+
+#[cfg(feature = "tachyon-db")]
+#[test]
+fn handles_stop_working_once_their_repository_goes()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let db = tachyon_db::Db::in_memory(tachyon_db::Options::default())?;
+    let (tx, repo) = (db.begin_write()?, rand::random());
+    TachyonStore::create(&tx, repo, FORMAT)?;
+    tx.commit()?;
+    let old = TachyonStore::open(&db, repo)?.ok_or("repository missing")?;
+
+    // Removed within the handle's own transaction, nothing it wrote lands.
+    let mut txn = old.begin()?;
+    blob(&mut txn)?;
+    TachyonStore::remove(txn.get_mut(), repo)?;
+    assert!(block_on(txn.finish()).is_err());
+    assert_eq!(block_on(old.snapshot()?.objects())?, []);
+
+    let tx = db.begin_write()?;
+    TachyonStore::remove(&tx, repo)?;
+    TachyonStore::create(&tx, repo, ObjectFormat::Sha1)?;
+    tx.commit()?;
+    assert!(old.snapshot().is_err() && old.begin().is_err());
+    let new = TachyonStore::open(&db, repo)?.ok_or("repository missing")?;
+    assert_eq!(new.snapshot()?.format(), ObjectFormat::Sha1);
+    // A transaction of the caller's finds the repository in its own database.
+    let format = TachyonStore::transaction(db.begin_write()?, repo)?.format();
+    assert_eq!(format, ObjectFormat::Sha1);
+    assert!(TachyonStore::transaction(db.begin_write()?, repo.wrapping_add(1)).is_err());
+    Ok(())
+}
+
+/// A gitlink names no object of the repository, even when its id is one, so a commit turning
+/// it into a file of that id adds the file.
+#[cfg(feature = "tachyon-db")]
+#[test]
+fn packs_send_a_file_that_replaces_a_gitlink_of_its_id()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let db = tachyon_db::Db::in_memory(tachyon_db::Options::default())?;
+    let (tx, repo) = (db.begin_write()?, rand::random());
+    TachyonStore::create(&tx, repo, FORMAT)?;
+    tx.commit()?;
+    let store = TachyonStore::open(&db, repo)?.ok_or("repository missing")?;
+
+    let mut txn = store.begin()?;
+    // Past a pack chunk, so it spans several.
+    let mut body = vec![0; 200 << 10];
+    rand::fill(body.as_mut_slice());
+    let file = block_on(write_object(&mut txn, ObjectKind::Blob, &body))?;
+    let tree = |mode| {
+        let entry = TreeEntry {
+            mode,
+            name: b"x",
+            oid: file,
+        };
+        encode_tree(&[entry])
+    };
+    let linked = block_on(write_object(
+        &mut txn,
+        ObjectKind::Tree,
+        &tree(TreeMode::Gitlink),
+    ))?;
+    let linked = commit_on(&mut txn, vec![], linked)?;
+    let filed = block_on(write_object(
+        &mut txn,
+        ObjectKind::Tree,
+        &tree(TreeMode::Regular),
+    ))?;
+    let filed = commit_on(&mut txn, vec![linked], filed)?;
+    block_on(txn.finish())?;
+
+    let snapshot = store.snapshot()?;
+    assert!(block_on(snapshot.introduced(filed))?.is_some());
+    for haves in [&[][..], &[linked]] {
+        assert!(pack_objects(&snapshot, &[filed], haves)?.contains(&(file, ObjectKind::Blob)));
+    }
     Ok(())
 }

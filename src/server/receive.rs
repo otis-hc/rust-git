@@ -104,7 +104,8 @@ fn is_null_hex(hex: &[u8]) -> bool {
 }
 
 /// Stores a push's pack, applies its updates atomically and, if both went through, finishes
-/// `txn`.
+/// `txn`. As git does, a pack sent with no updates or only deletions isn't stored: no ref
+/// could name what it holds.
 ///
 /// A push the client got wrong is refused in the report; only backend failures are errors.
 /// To check pushed objects against a policy before refs move, run [`pack::ingest`],
@@ -130,7 +131,8 @@ pub async fn receive<T: Transaction + Send>(
     request: &PushRequest<'_>,
     limits: Limits,
 ) -> Result<Report> {
-    if let Some(pack) = request.pack {
+    let keeps_pack = request.updates.iter().any(|update| update.new.is_some());
+    if let Some(pack) = request.pack.filter(|_| keeps_pack) {
         match pack::ingest(&mut txn, pack, limits, &[]).await {
             Ok(_) => {}
             // A push whose objects link outside it and the store lacks a base or link.
@@ -156,7 +158,7 @@ fn unpack_failed(updates: &[RefUpdate], error: &Error) -> Report {
 }
 
 /// Applies `updates` all or none, after checking each is well formed and points branches at
-/// commits the transaction has.
+/// commits the transaction has, and that no ref would be named as a directory of another.
 ///
 /// # Errors
 ///
@@ -201,10 +203,11 @@ pub async fn apply_updates<T: Transaction + Send>(
             refs,
         });
     }
-    if txn.update_refs(updates).await? {
-        Ok(Report::uniform(updates, Ok(())))
-    } else {
-        Ok(Report::uniform(updates, Err("stale ref")))
+    match txn.update_refs(updates).await {
+        Ok(true) => Ok(Report::uniform(updates, Ok(()))),
+        Ok(false) => Ok(Report::uniform(updates, Err("stale ref"))),
+        Err(Error::Invalid(reason)) => Ok(Report::uniform(updates, Err(reason))),
+        Err(error) => Err(error),
     }
 }
 
@@ -259,6 +262,52 @@ impl PushCommands {
 mod tests {
     use super::*;
     use crate::ObjectFormat;
+    use crate::object::{self, Object};
+    use crate::store::{MemoryStore, Store, block_on, write_object};
+
+    #[test]
+    fn pushes_naming_nothing_new_store_no_pack() -> Result<()> {
+        let format = ObjectFormat::Sha256;
+        let store = MemoryStore::new(format);
+        let mut txn = store.begin();
+        let tagged = block_on(write_object(&mut txn, ObjectKind::Blob, b"tagged\n"))?;
+        let create = RefUpdate {
+            name: "refs/tags/x".into(),
+            old: None,
+            new: Some(tagged),
+        };
+        assert!(block_on(txn.update_refs(&[create]))?);
+        block_on(txn.finish())?;
+
+        let mut body = vec![0; 64];
+        rand::fill(body.as_mut_slice());
+        let oid = object::hash(format, ObjectKind::Blob, &body)?;
+        let pack = pack::encode(
+            format,
+            &[Object {
+                oid,
+                kind: ObjectKind::Blob,
+                body,
+            }],
+        )?;
+        let delete = RefUpdate {
+            name: "refs/tags/x".into(),
+            old: Some(tagged),
+            new: None,
+        };
+        for updates in [Vec::new(), vec![delete]] {
+            let request = PushRequest {
+                updates,
+                report_status: true,
+                shallow: Vec::new(),
+                pack: Some(&pack),
+            };
+            assert!(block_on(receive(store.begin(), &request, Limits::default()))?.is_ok());
+            assert!(block_on(store.info(oid))?.is_none());
+        }
+        assert!(block_on(store.refs())?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn shallow_clients_deleting_refs_send_no_pack() -> Result<()> {

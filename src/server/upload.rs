@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use super::{Advertisement, MAX_REQUEST_IDS, oid_field};
-use crate::pack::{Deepen, PackOptions, PackStream, Shallow, ShallowUpdate};
+use crate::pack::{Deepen, PackOptions, PackStream, Shallow, ShallowUpdate, Tags};
 use crate::pkt_line::{self, Packet};
 use crate::store::Store;
 use crate::{Error, ObjectFormat, Oid, Result};
@@ -179,6 +179,9 @@ impl UploadSession {
                     self.options.sideband = has(b"side-band-64k");
                     self.options.thin = has(b"thin-pack");
                     self.options.ofs_delta = has(b"ofs-delta");
+                    if has(b"include-tag") {
+                        self.options.tags = Tags::Included;
+                    }
                     self.multi_ack = has(b"multi_ack_detailed");
                     // v0 asks for it as a capability, v2 as an argument.
                     self.shallow.relative = has(b"deepen-relative");

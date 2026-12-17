@@ -9,6 +9,8 @@ use crate::object::TreeMode;
 use crate::{Error, Result};
 
 const BLOCK: usize = 512;
+/// The latest time a ustar header holds; later ones are clamped to it, as `git archive` does.
+const USTAR_MAX_TIME: i64 = 0o777_7777_7777;
 
 pub(super) fn gzip() -> CompressStream {
     CompressStream::new(Level::DEFAULT, deflate_turbo::Format::Gzip)
@@ -167,7 +169,7 @@ fn header(
     octal(
         &mut header,
         136..148,
-        u64::try_from(time).unwrap_or_default(),
+        u64::try_from(time.min(USTAR_MAX_TIME)).unwrap_or_default(),
     )?;
     field(&mut header, 148..156, b"        ")?;
     field(&mut header, 156..157, &[kind])?;
@@ -203,5 +205,18 @@ fn pax_len(key: &str, value: usize) -> usize {
             return len;
         }
         len = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_past_ustar_are_clamped() -> Result<()> {
+        let time = rand::random_range(USTAR_MAX_TIME..=i64::MAX);
+        let header = header(b"file", 0o644, 0, b'0', &[], time)?;
+        assert_eq!(header.get(136..148), Some(&b"77777777777\0"[..]));
+        Ok(())
     }
 }

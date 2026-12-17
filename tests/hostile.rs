@@ -8,7 +8,9 @@ use rust_git::object::{self, Commit, Identity, ObjectKind, Tag, TreeEntry, TreeM
 use rust_git::pkt_line;
 use rust_git::refs::RefUpdate;
 use rust_git::refs::Report;
-use rust_git::server::{AdvertisedRef, Advertisement, CommandSession};
+use rust_git::server::{AdvertisedRef, Advertisement, CommandSession, apply_updates};
+#[cfg(feature = "tachyon-db")]
+use rust_git::store::TachyonStore;
 use rust_git::store::{MemoryStore, Transaction, block_on, write_object};
 use rust_git::{Error, ObjectFormat, Oid, Result};
 
@@ -51,6 +53,26 @@ fn dotgit_alias() -> String {
     format!("{dir}{base}{tail}{stream}")
 }
 
+/// A name some filesystem reads as `.gitmodules`.
+fn gitmodules_alias() -> String {
+    if rand::random() {
+        let mut name: Vec<char> = random_case(".gitmodules").chars().collect();
+        name.insert(rand::random_range(1..=name.len()), '\u{200d}');
+        return name.into_iter().collect();
+    }
+    let base = match rand::random_range(0..3) {
+        0 => random_case(".gitmodules"),
+        1 => format!("{}~{}", random_case("gitmod"), rand::random_range(1..=4)),
+        _ => format!("{}~{}", random_case("gi7eba"), rand::random_range(1..=9)),
+    };
+    let tail: String = (0..rand::random_range(0..4))
+        .map(|_| if rand::random() { '.' } else { ' ' })
+        .collect();
+    let stream = if rand::random() { ":$DATA" } else { "" };
+    let dir = if rand::random() { "dir\\" } else { "" };
+    format!("{dir}{base}{tail}{stream}")
+}
+
 /// A tree body in the given order, unlike `encode_tree`.
 fn raw_tree(entries: &[(TreeMode, &[u8], Oid)]) -> Vec<u8> {
     let mut body = Vec::new();
@@ -79,6 +101,26 @@ fn trees_git_would_reject_are_invalid() -> Result<()> {
     for lookalike in [".gitignore", "git~10", ".git-x", "dir\\.github"] {
         assert!(
             valid(&[(TreeMode::Tree, lookalike.as_bytes(), oid)]),
+            "{lookalike}"
+        );
+    }
+
+    // Old clients follow a symlinked `.gitmodules` out of the checkout; git's fsck refuses one.
+    let alias = gitmodules_alias();
+    assert!(
+        !valid(&[(TreeMode::Symlink, alias.as_bytes(), oid)]),
+        "{alias:?}"
+    );
+    assert!(valid(&[(TreeMode::Regular, alias.as_bytes(), oid)]));
+    for lookalike in [
+        "gitmodules",
+        ".gitmodulesx",
+        "GITMOD~5",
+        "gi7eba~12",
+        "gi7eb~1",
+    ] {
+        assert!(
+            valid(&[(TreeMode::Symlink, lookalike.as_bytes(), oid)]),
             "{lookalike}"
         );
     }
@@ -192,7 +234,13 @@ fn ref_names_and_prefixes_cannot_escape() -> Result<()> {
             Archive::new(&store, tree, options).await.map(drop)
         })
     };
-    let escaping = [r"..\..\evil", r"a\..\..\evil", r"\evil"];
+    let escaping = [
+        r"..\..\evil",
+        r"a\..\..\evil",
+        r"\evil",
+        r"C:\evil",
+        "c:evil",
+    ];
     let name = escaping.get(rand::random_range(0..escaping.len()));
     assert!(archive_of("file", r"project\").is_ok());
     assert!(matches!(
@@ -486,5 +534,91 @@ fn archives_of_tree_bombs_stop_at_the_limit() -> Result<()> {
     options.limit = rand::random_range(0..1 << 24);
     let archive = block_on(Archive::new(&store, tree, options));
     assert!(matches!(archive, Err(Error::TooLarge(_))));
+    Ok(())
+}
+
+#[test]
+fn tags_nested_past_peeling_leave_the_repository_fetchable() -> Result<()> {
+    let store = MemoryStore::new(FORMAT);
+    let mut txn = store.begin();
+    let main = commit_of(&mut txn, Vec::new())?;
+    let (mut object, mut kind) = (main, ObjectKind::Commit);
+    for depth in 0..rand::random_range(16..40) {
+        let tag = Tag {
+            object,
+            kind,
+            name: format!("t{depth}"),
+            tagger: None,
+            message: String::new(),
+        };
+        (object, kind) = (
+            block_on(write_object(&mut txn, ObjectKind::Tag, &tag.to_bytes()))?,
+            ObjectKind::Tag,
+        );
+    }
+    let updates =
+        [("refs/heads/main", main), ("refs/tags/deep", object)].map(|(name, new)| RefUpdate {
+            name: name.into(),
+            old: None,
+            new: Some(new),
+        });
+    assert!(block_on(txn.update_refs(&updates))?);
+    block_on(txn.finish())?;
+
+    let advertisement = block_on(Advertisement::load(&store))?;
+    assert!(
+        advertisement
+            .refs
+            .iter()
+            .all(|reference| reference.peeled.is_none())
+    );
+    assert_eq!(block_on(rust_git::client::local_haves(&store, 2))?, [main]);
+    Ok(())
+}
+
+/// Git keeps refs as files, so none can be named as a directory of another, whatever the batch.
+fn refs_cannot_nest<T: Transaction + Send>(mut txn: T) -> Result<()> {
+    let tip = commit_of(&mut txn, vec![])?;
+    let update = |name: &str, old, new| RefUpdate {
+        name: name.to_owned(),
+        old,
+        new,
+    };
+    assert!(block_on(txn.update_refs(&[update(
+        "refs/heads/a",
+        None,
+        Some(tip)
+    )]))?);
+    for name in ["refs/heads/a/b", "refs/heads"] {
+        let report = block_on(apply_updates(&mut txn, &[update(name, None, Some(tip))]))?;
+        let refused = Err("ref name conflicts with another ref".to_owned());
+        assert_eq!(report.refs, [(name.to_owned(), refused)]);
+    }
+    let both = [
+        update("refs/tags/x", None, Some(tip)),
+        update("refs/tags/x/y", None, Some(tip)),
+    ];
+    assert!(block_on(txn.update_refs(&both)).is_err());
+    // A ref deleted in the same batch makes way.
+    let moved = [
+        update("refs/heads/a", Some(tip), None),
+        update("refs/heads/a/b", None, Some(tip)),
+    ];
+    assert!(block_on(txn.update_refs(&moved))?);
+    Ok(())
+}
+
+#[test]
+fn refs_cannot_nest_in_any_store() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    refs_cannot_nest(MemoryStore::new(FORMAT).begin())?;
+    #[cfg(feature = "tachyon-db")]
+    {
+        let db = tachyon_db::Db::in_memory(tachyon_db::Options::default())?;
+        let (tx, repo) = (db.begin_write()?, rand::random());
+        TachyonStore::create(&tx, repo, FORMAT)?;
+        tx.commit()?;
+        let store = TachyonStore::open(&db, repo)?.ok_or("repository missing")?;
+        refs_cannot_nest(store.begin()?)?;
+    }
     Ok(())
 }

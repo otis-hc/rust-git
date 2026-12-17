@@ -25,36 +25,55 @@ pub async fn ingest<T: Transaction + Send>(
     let format = txn.format();
     let shallow: HashSet<Oid> = shallow.iter().copied().collect();
     let mut decoder = PackDecoder::new(format, pack, limits)?;
+    let mut remaining = decoder.len();
     let mut kinds = HashMap::with_capacity(decoder.len());
-    let mut links = HashSet::new();
+    // Links neither the store nor the pack so far holds. Each must come later in the pack, so
+    // there can't be more of them than entries left, however many links the pack makes.
+    let mut pending: HashMap<Oid, ObjectKind> = HashMap::new();
     loop {
-        match decoder.step()? {
-            Step::Entry(entry) => {
-                let mut linked = object::links(format, entry.kind, entry.body)?;
-                if shallow.contains(&entry.oid) {
-                    linked.retain(|(_, kind)| *kind != ObjectKind::Commit);
-                }
-                links.extend(linked);
-                kinds.insert(entry.oid, entry.kind);
-                txn.insert(&entry).await?;
-            }
+        let entry = match decoder.step()? {
+            Step::Entry(entry) => entry,
             Step::NeedBase(oid) => {
                 let base = txn.read(oid).await?;
                 decoder.provide(oid, base.map(|base| (base.kind, base.body)));
+                continue;
             }
             Step::Done => break,
+        };
+        remaining = remaining.saturating_sub(1);
+        if pending
+            .remove(&entry.oid)
+            .is_some_and(|kind| kind != entry.kind)
+        {
+            return Err(Error::Invalid("link to an object of the wrong kind"));
+        }
+        let links = object::Links::new(format, entry.kind, entry.body)?;
+        let cut = shallow.contains(&entry.oid);
+        kinds.insert(entry.oid, entry.kind);
+        txn.insert(&entry).await?;
+        for link in links {
+            let (oid, kind) = link?;
+            if cut && kind == ObjectKind::Commit {
+                continue;
+            }
+            let found = match kinds.get(&oid).or_else(|| pending.get(&oid)) {
+                Some(found) => Some(*found),
+                None => txn.info(oid).await?.map(|info| info.kind),
+            };
+            match found {
+                Some(found) if found == kind => {}
+                Some(_) => return Err(Error::Invalid("link to an object of the wrong kind")),
+                None => {
+                    pending.insert(oid, kind);
+                    if pending.len() > remaining {
+                        return Err(Error::Missing(oid));
+                    }
+                }
+            }
         }
     }
-    for (oid, kind) in links {
-        let found: Option<ObjectKind> = match kinds.get(&oid) {
-            Some(kind) => Some(*kind),
-            None => txn.info(oid).await?.map(|info| info.kind),
-        };
-        match found {
-            Some(found) if found == kind => {}
-            Some(_) => return Err(Error::Invalid("link to an object of the wrong kind")),
-            None => return Err(Error::Missing(oid)),
-        }
+    if let Some(oid) = pending.keys().next() {
+        return Err(Error::Missing(*oid));
     }
     Ok(decoder.len())
 }

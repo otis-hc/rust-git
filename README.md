@@ -99,13 +99,14 @@ fn fetch(
     Ok(Some(main))
 }
 
-/// Pushes `updates` to a remote whose receive-pack `info/refs` returned `advertised`.
+/// Pushes `updates` to a remote whose receive-pack `info/refs` returned `advertised`, and
+/// returns whether it took every one.
 fn push(
     store: &MemoryStore,
     advertised: &[u8],
     updates: &[RefUpdate],
     post: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
-) -> Result<Report> {
+) -> Result<bool> {
     let remote = Remote::parse(advertised)?;
     let request = block_on(async {
         let push = Push::new(store, &remote, updates, &[]).await?;
@@ -117,7 +118,7 @@ fn push(
         }
         Ok::<_, rust_git::Error>(request)
     })?;
-    Report::parse(&post(&request)?)
+    Ok(Report::parse(&post(&request)?)?.confirms(updates))
 }
 ```
 
@@ -135,7 +136,8 @@ a network database. A synchronous backend implements `BlockingStore` and
 only a handful of methods: `head`, `refs`, `info` and `read` to read, and
 `insert`, `update_refs`, `set_head` and `finish` to write. Two optional ones
 make it faster: `stored` lets packs copy the bytes it keeps without
-recompressing them, and `commit` lets history walks use a commit index.
+recompressing them, so it must check them first, and `commit` lets history
+walks use a commit index.
 Garbage collection needs two more, `objects` and `remove_objects`.
 
 Two backends come with the crate:
@@ -145,8 +147,8 @@ Two backends come with the crate:
   repositories in one [tachyon-db](https://crates.io/crates/tachyon-db) file.
   It stores pushed deltas as they arrive, as long as their chains stay short,
   indexes commits with generation numbers and with the objects each adds to
-  its first parent, so clones skip walking trees, and checks every object's
-  hash when it's read.
+  its first parent, so clones skip walking trees. It checks every object's
+  hash when it's read, and a CRC-32 of the bytes packs copy, as git does.
 
 ## History, diffs and more
 
@@ -157,12 +159,14 @@ Two backends come with the crate:
 | `blame` | Which commit last changed each line, along first parents |
 | `archive` | Zip, tar and tar.gz of a tree, streamed, with the exact size up front for zip and tar |
 | `merge` | Merge bases, three-way merges of commits, trees and lines with conflict markers, cherry-picks and rebases |
-| `gc` | The objects refs reach, and removing the rest |
+| `gc` | The objects refs reach, and removing the rest, stopping at any missing object |
 | `signed` | The signed payload and signature of a commit or tag (OpenPGP, SSH or X.509), for your verifier |
 | `object`, `pack`, `delta`, `pkt_line` | The formats underneath, for anything the modules above don't cover |
 
 Everything a peer sends is bounded by `Limits`: object count, object size,
-total inflated size and delta depth. Peer-caused errors are separate from
+total inflated size and delta depth. They bound one pack, not how many arrive
+at once, so a server should cap that too; `Limits` says what memory a pack
+takes. Peer-caused errors are separate from
 backend failures (`Error::is_peer_fault`), so a server can tell a bad request
 from a broken disk.
 

@@ -11,10 +11,12 @@
 //!   [`Remote::ls_refs_request`] and read the answer with [`Remote::read_ls_refs`] first.
 //! - **Shallow clones**: the caller keeps the list of shallow commits, as git keeps
 //!   `.git/shallow`. Pass it and a [`Deepen`](crate::pack::Deepen) to [`fetch_request`], update
-//!   it with [`FetchResponse::update_shallow`], and pass it to [`Push::new`].
+//!   it with [`FetchResponse::update_shallow`], and pass it to [`Push::new`] and
+//!   [`gc::collect`](crate::gc::collect).
 //! - **Push** (`git-receive-pack`): parse the advertisement, send what [`Push::new`] plans,
-//!   commands first and then its pack, and parse the answer with
-//!   [`Report::parse`](crate::refs::Report::parse).
+//!   commands first and then its pack, parse the answer with
+//!   [`Report::parse`](crate::refs::Report::parse), and check it answers every update with
+//!   [`Report::confirms`](crate::refs::Report::confirms).
 
 mod fetch;
 mod push;

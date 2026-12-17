@@ -60,11 +60,13 @@ impl ShallowUpdate {
         limit: usize,
     ) -> Result<Self> {
         let mut known = Vec::new();
+        let mut named = HashSet::new();
         for oid in receiver {
-            if store
-                .info(*oid)
-                .await?
-                .is_some_and(|info| info.kind == ObjectKind::Commit)
+            if named.insert(*oid)
+                && store
+                    .info(*oid)
+                    .await?
+                    .is_some_and(|info| info.kind == ObjectKind::Commit)
             {
                 known.push(*oid);
             }
@@ -74,7 +76,7 @@ impl ShallowUpdate {
             update.cut.receiver = known;
             return Ok(update);
         };
-        let tips = commits(store, wants).await?;
+        let tips = commits(store, wants, limit).await?;
         let (reached, boundary) = match deepen {
             Deepen::Depth(0) | Deepen::Relative(0) => return Err(Error::Invalid("deepen 0")),
             // Only shallow commits the wants reach are deepened, or a client could name any
@@ -89,11 +91,11 @@ impl ShallowUpdate {
                 by_depth(store, &starts, depth.saturating_add(1), limit).await?
             }
             Deepen::Exclude { since, not } => {
-                let mut excluded = Vec::new();
-                for name in not {
-                    let oid = resolve_ref(refs, name).ok_or(Error::Invalid("deepen-not ref"))?;
-                    excluded.extend(commits(store, &[oid]).await?);
-                }
+                let not = not
+                    .iter()
+                    .map(|name| resolve_ref(refs, name).ok_or(Error::Invalid("deepen-not ref")))
+                    .collect::<Result<Vec<_>>>()?;
+                let excluded = commits(store, &not, limit).await?;
                 by_exclusion(store, &tips, *since, &excluded, limit).await?
             }
         };
@@ -119,15 +121,25 @@ impl ShallowUpdate {
     }
 }
 
-/// The commits `oids` peel to.
-async fn commits<S: Store + Sync>(store: &S, oids: &[Oid]) -> Result<Vec<Oid>> {
-    let mut found = Vec::new();
-    for oid in oids {
-        if let Some((peeled, ObjectKind::Commit)) = walk::peel(store, *oid).await? {
-            found.push(peeled);
-        }
+/// The commits `oids` peel to, peeled as packs peel them.
+async fn commits<S: Store + Sync>(store: &S, oids: &[Oid], limit: usize) -> Result<Vec<Oid>> {
+    let (_, ends) = walk::peel_all(store, oids, limit).await?;
+    Ok(ends
+        .into_iter()
+        .filter(|(_, kind)| *kind == ObjectKind::Commit)
+        .map(|(oid, _)| oid)
+        .collect())
+}
+
+/// Adds `oid` to `seen`, failing past `limit`; returns whether it is new.
+fn visit(seen: &mut HashSet<Oid>, oid: Oid, limit: usize) -> Result<bool> {
+    if !seen.insert(oid) {
+        return Ok(false);
     }
-    Ok(found)
+    if seen.len() > limit {
+        return Err(Error::TooLarge("history"));
+    }
+    Ok(true)
 }
 
 /// A ref by its full name or as `git` abbreviates one.
@@ -137,7 +149,11 @@ fn resolve_ref(refs: &BTreeMap<String, Oid>, name: &str) -> Option<Oid> {
         .find_map(|prefix| refs.get(&format!("{prefix}{name}")).copied())
 }
 
-/// Those of `targets` that `tips` reach, walking no further than them or past `limit` commits.
+/// Those of `targets` that `tips` reach, walking no further than them.
+///
+/// # Errors
+///
+/// [`Error::TooLarge`] if finding them takes more than `limit` commits.
 async fn reached_among<S: Store + Sync>(
     store: &S,
     tips: &[Oid],
@@ -146,19 +162,25 @@ async fn reached_among<S: Store + Sync>(
 ) -> Result<Vec<Oid>> {
     let targets: HashSet<Oid> = targets.iter().copied().collect();
     let mut seen = HashSet::new();
-    let mut found = Vec::new();
-    let mut stack = tips.to_vec();
-    while let Some(oid) = stack.pop() {
-        if seen.len() >= limit || found.len() == targets.len() {
-            break;
+    let mut stack = Vec::new();
+    for tip in tips {
+        if visit(&mut seen, *tip, limit)? {
+            stack.push(*tip);
         }
-        if !seen.insert(oid) {
-            continue;
+    }
+    let mut found = Vec::new();
+    while let Some(oid) = stack.pop() {
+        if found.len() == targets.len() {
+            break;
         }
         if targets.contains(&oid) {
             found.push(oid);
         } else if let Some(node) = store.commit(oid).await? {
-            stack.extend(node.parents);
+            for parent in node.parents {
+                if visit(&mut seen, parent, limit)? {
+                    stack.push(parent);
+                }
+            }
         }
     }
     Ok(found)
@@ -173,22 +195,25 @@ async fn by_depth<S: Store + Sync>(
 ) -> Result<(HashSet<Oid>, Vec<Oid>)> {
     let mut reached = HashSet::new();
     let mut boundary = Vec::new();
-    let mut queue: VecDeque<(Oid, u32)> = starts.iter().map(|oid| (*oid, 1)).collect();
+    let mut queue = VecDeque::new();
+    for start in starts {
+        if visit(&mut reached, *start, limit)? {
+            queue.push_back((*start, 1));
+        }
+    }
     // Breadth first, so each commit is first reached at its least depth.
     while let Some((oid, at)) = queue.pop_front() {
-        if !reached.insert(oid) {
-            continue;
-        }
-        if reached.len() > limit {
-            return Err(Error::TooLarge("history"));
-        }
         if at >= depth {
             boundary.push(oid);
             continue;
         }
         let node = store.commit(oid).await?.ok_or(Error::Missing(oid))?;
         let next = at.saturating_add(1);
-        queue.extend(node.parents.into_iter().map(|parent| (parent, next)));
+        for parent in node.parents {
+            if visit(&mut reached, parent, limit)? {
+                queue.push_back((parent, next));
+            }
+        }
     }
     Ok((reached, boundary))
 }
@@ -217,11 +242,16 @@ async fn by_exclusion<S: Store + Sync>(
         )
     };
     let mut seen = HashSet::new();
+    let mut stack = Vec::new();
+    for tip in tips {
+        if visit(&mut seen, *tip, limit)? {
+            stack.push(*tip);
+        }
+    }
     let mut included = HashSet::new();
     let mut parents = Vec::new();
-    let mut stack = tips.to_vec();
     while let Some(oid) = stack.pop() {
-        if !seen.insert(oid) || lacking.as_ref().is_some_and(|set| !set.contains(&oid)) {
+        if lacking.as_ref().is_some_and(|set| !set.contains(&oid)) {
             continue;
         }
         let node = store.commit(oid).await?.ok_or(Error::Missing(oid))?;
@@ -229,10 +259,11 @@ async fn by_exclusion<S: Store + Sync>(
             continue;
         }
         included.insert(oid);
-        if included.len() > limit {
-            return Err(Error::TooLarge("history"));
+        for parent in &node.parents {
+            if visit(&mut seen, *parent, limit)? {
+                stack.push(*parent);
+            }
         }
-        stack.extend(node.parents.iter().copied());
         parents.push((oid, node.parents));
     }
     if included.is_empty() {
@@ -244,4 +275,51 @@ async fn by_exclusion<S: Store + Sync>(
         .map(|(oid, _)| oid)
         .collect();
     Ok((included, boundary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ObjectFormat;
+    use crate::object::{Commit, Identity};
+    use crate::store::{MemoryStore, Transaction, block_on, write_object};
+
+    #[test]
+    fn deepening_past_the_limit_fails_instead_of_stopping_short() -> Result<()> {
+        let store = MemoryStore::new(ObjectFormat::Sha256);
+        let mut txn = store.begin();
+        let tree = block_on(write_object(&mut txn, ObjectKind::Tree, b""))?;
+        let mut chain: Vec<Oid> = Vec::new();
+        for _ in 0..rand::random_range(2..10) {
+            let who = Identity {
+                name: "A U Thor".into(),
+                email: "author@example.com".into(),
+                time: rand::random_range(0..1 << 31),
+                offset: 0,
+            };
+            let commit = Commit {
+                tree,
+                parents: chain.last().copied().into_iter().collect(),
+                author: who.clone(),
+                committer: who,
+                message: String::new(),
+            };
+            chain.push(block_on(write_object(
+                &mut txn,
+                ObjectKind::Commit,
+                &commit.to_bytes(),
+            ))?);
+        }
+        block_on(txn.finish())?;
+        let (Some(root), Some(tip)) = (chain.first(), chain.last()) else {
+            return Err(Error::Invalid("no commits"));
+        };
+        let reach = |limit| block_on(reached_among(&store, &[*tip], &[*root], limit));
+        assert_eq!(reach(chain.len())?, [*root]);
+        assert!(matches!(
+            reach(chain.len().saturating_sub(1)),
+            Err(Error::TooLarge(_))
+        ));
+        Ok(())
+    }
 }

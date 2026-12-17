@@ -39,7 +39,7 @@ pub struct ArchiveOptions {
     pub format: ArchiveFormat,
     /// Put before every path, as `git archive --prefix`; usually a directory such as
     /// `project-1.0/`. It may not be absolute, hold a NUL or a `..` component, with `\`
-    /// counting as a separator as it does on Windows.
+    /// counting as a separator and `C:` naming a drive as they do on Windows.
     pub prefix: String,
     /// Every entry's modification time, in seconds since the Unix epoch.
     pub time: i64,
@@ -231,10 +231,11 @@ impl<'s, S: Store + Sync> Archive<'s, S> {
 }
 
 /// Whether extracting `name` could write outside the extraction directory, with `\` counting
-/// as a separator as it does on Windows.
+/// as a separator and `C:` naming a drive as they do on Windows.
 fn escapes(name: &[u8]) -> bool {
     let separator = |byte: &u8| matches!(byte, b'/' | b'\\');
     name.first().is_some_and(separator)
+        || matches!(name, [drive, b':', ..] if drive.is_ascii_alphabetic())
         || name.contains(&0)
         || name.split(separator).any(|part| part == b"..")
 }

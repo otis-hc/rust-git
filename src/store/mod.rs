@@ -94,8 +94,9 @@ pub trait Store {
     /// A whole object, or `None` if it is missing.
     fn read(&self, oid: Oid) -> impl Future<Output = Result<Option<Object>>> + Send;
 
-    /// The object as stored, for backends that keep packed data. Defaults to `None`, which
-    /// makes packs compress the body from [`read`](Self::read).
+    /// The object as stored, for backends that keep packed data. Packs copy it as it is, so
+    /// check it first, such as against a checksum kept with it. Defaults to `None`, which makes
+    /// packs compress the body from [`read`](Self::read).
     fn stored(&self, oid: Oid) -> impl Future<Output = Result<Option<Stored>>> + Send {
         let _ = oid;
         future::ready(Ok(None))
@@ -128,12 +129,20 @@ pub trait Store {
 /// A change to a repository, which reads its own writes.
 ///
 /// Dropping it without [`finish`](Self::finish) must leave the repository unchanged.
+///
+/// Every object a repository holds must have the objects it links to, as git requires of
+/// a repository, but for the parents of shallow commits: pushes take any object they find as
+/// complete. [`pack::ingest`](crate::pack::ingest) and [`gc::collect`](crate::gc::collect)
+/// keep it so.
 pub trait Transaction: Store {
     /// Adds an object from a pack. Adding one that exists already is not an error.
     fn insert(&mut self, entry: &Entry<'_>) -> impl Future<Output = Result<()>> + Send;
 
     /// Applies every update, or none if any ref doesn't hold its update's `old` value.
     /// Returns whether they were applied.
+    ///
+    /// Backends must refuse with [`Error::Invalid`] a batch that would leave a ref named as a
+    /// directory of another, such as `refs/heads/a` beside `refs/heads/a/b`.
     fn update_refs(&mut self, updates: &[RefUpdate]) -> impl Future<Output = Result<bool>> + Send;
 
     /// Points `HEAD` at `target`, a full ref name. Backends should refuse a name
@@ -141,10 +150,10 @@ pub trait Transaction: Store {
     fn set_head(&mut self, target: &str) -> impl Future<Output = Result<()>> + Send;
 
     /// Removes the objects `oids` that exist, for [`gc::collect`](crate::gc::collect), and
-    /// returns how many went. A backend may keep some, such as the delta bases of objects it
-    /// keeps. It must make [`finish`](Self::finish) fail if a transaction that finished
-    /// meanwhile could have made one of them reachable. Defaults to an [`Error::Store`] for
-    /// backends that can't remove objects.
+    /// returns how many went. All of them must go: one kept, say as a delta base, would stay
+    /// without the objects it links to. It must make [`finish`](Self::finish) fail if a
+    /// transaction that finished meanwhile could have made one of them reachable. Defaults to
+    /// an [`Error::Store`] for backends that can't remove objects.
     fn remove_objects(&mut self, oids: &[Oid]) -> impl Future<Output = Result<usize>> + Send {
         let _ = oids;
         future::ready(Err(unsupported()))
@@ -318,6 +327,9 @@ impl<T: BlockingTransaction> Transaction for T {
 }
 
 /// Checks, hashes, compresses and inserts one object, as `git hash-object -w` does.
+///
+/// The objects it links to aren't checked, so write them first: pushes take every object a
+/// repository holds to have them.
 ///
 /// # Errors
 ///

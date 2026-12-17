@@ -1,5 +1,4 @@
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
 use super::ObjectKind;
 use crate::{ObjectFormat, Oid};
@@ -98,12 +97,28 @@ impl TreeEntry<'_> {
 /// its `.git`: in any case, as NTFS or HFS+ aliases it, or after a `\`, which Windows splits
 /// paths at.
 #[must_use]
-pub fn parse_tree(format: ObjectFormat, mut body: &[u8]) -> Option<Vec<TreeEntry<'_>>> {
-    let mut entries = Vec::new();
-    while !body.is_empty() {
+pub fn parse_tree(format: ObjectFormat, body: &[u8]) -> Option<Vec<TreeEntry<'_>>> {
+    Entries::new(format, body).collect()
+}
+
+/// A tree's entries as [`parse_tree`] reads them, one at a time, so a large tree needn't be
+/// held twice. A malformed entry comes out as `None` and ends it.
+#[derive(Debug)]
+pub(crate) struct Entries<'a> {
+    format: ObjectFormat,
+    body: &'a [u8],
+}
+
+impl<'a> Entries<'a> {
+    pub(crate) const fn new(format: ObjectFormat, body: &'a [u8]) -> Self {
+        Self { format, body }
+    }
+
+    fn entry(&mut self) -> Option<TreeEntry<'a>> {
+        let body = self.body;
         let space = body.iter().position(|byte| *byte == b' ')?;
         let mode = TreeMode::parse(body.get(..space)?)?;
-        body = body.get(space.checked_add(1)?..)?;
+        let body = body.get(space.checked_add(1)?..)?;
         let nul = body.iter().position(|byte| *byte == 0)?;
         let name = body.get(..nul)?;
         if name.is_empty()
@@ -114,23 +129,65 @@ pub fn parse_tree(format: ObjectFormat, mut body: &[u8]) -> Option<Vec<TreeEntry
         {
             return None;
         }
-        body = body.get(nul.checked_add(1)?..)?;
-        let oid = Oid::from_bytes(body.get(..format.oid_len())?)?;
-        body = body.get(format.oid_len()..)?;
-        entries.push(TreeEntry { mode, name, oid });
+        let body = body.get(nul.checked_add(1)?..)?;
+        let (oid, body) = body.split_at_checked(self.format.oid_len())?;
+        self.body = body;
+        Some(TreeEntry {
+            mode,
+            name,
+            oid: Oid::from_bytes(oid)?,
+        })
     }
-    Some(entries)
 }
 
-/// Whether `entries` are in git's order with no name twice, as git's fsck requires. A file and
-/// a directory of one name sort apart, so order alone doesn't rule out repeats, which could
-/// make a checkout or archive write through a symlink.
-pub(crate) fn canonical(entries: &[TreeEntry<'_>]) -> bool {
-    let mut names = HashSet::with_capacity(entries.len());
-    entries
-        .windows(2)
-        .all(|pair| matches!(pair, [a, b] if a.git_cmp(b) == Ordering::Less))
-        && entries.iter().all(|entry| names.insert(entry.name))
+impl<'a> Iterator for Entries<'a> {
+    type Item = Option<TreeEntry<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.body.is_empty() {
+            return None;
+        }
+        let entry = self.entry();
+        if entry.is_none() {
+            self.body = &[];
+        }
+        Some(entry)
+    }
+}
+
+/// Whether `body` parses as a tree in git's order with no name twice and no symlink some
+/// filesystem reads as `.gitmodules`, as git's fsck requires. A file and a directory of one
+/// name sort apart, so order alone doesn't rule out repeats, which could make a checkout or
+/// archive write through a symlink.
+pub(crate) fn valid_tree(format: ObjectFormat, body: &[u8]) -> bool {
+    let mut previous: Option<TreeEntry<'_>> = None;
+    // Files a later directory could repeat, as git's fsck tracks them: as directories, to
+    // compare as one would, and each a prefix of the next. Most trees hold one at a time.
+    let mut files: Vec<TreeEntry<'_>> = Vec::new();
+    for entry in Entries::new(format, body) {
+        let Some(entry) = entry else { return false };
+        if previous.is_some_and(|previous| previous.git_cmp(&entry) != Ordering::Less)
+            || gitmodules_symlink(&entry)
+        {
+            return false;
+        }
+        while files
+            .last()
+            .is_some_and(|file| entry.git_cmp(file) == Ordering::Greater)
+        {
+            files.pop();
+        }
+        if entry.mode != TreeMode::Tree {
+            files.push(TreeEntry {
+                mode: TreeMode::Tree,
+                ..entry
+            });
+        } else if files.last().is_some_and(|file| file.name == entry.name) {
+            return false;
+        }
+        previous = Some(entry);
+    }
+    true
 }
 
 /// Code points HFS+ ignores in names, per git's `next_hfs_char`.
@@ -141,7 +198,21 @@ const HFS_IGNORED: [char; 16] = [
 
 /// Git's `is_hfs_dotgit`, and `is_ntfs_dotgit` on each `\`-separated part, as its fsck checks.
 fn is_dotgit(name: &[u8]) -> bool {
-    is_hfs_dotgit(name) || name.split(|byte| *byte == b'\\').any(is_ntfs_dotgit)
+    is_hfs_dot(name, ".git") || name.split(|byte| *byte == b'\\').any(is_ntfs_dotgit)
+}
+
+/// Whether `entry` is a symlink some filesystem reads as `.gitmodules`, which git's fsck
+/// refuses (`gitmodulesSymlink`): old clients follow it out of the checkout. As there, NTFS
+/// names are the whole name and what follows each `\`.
+fn gitmodules_symlink(entry: &TreeEntry<'_>) -> bool {
+    fn after_backslash<'a>(part: &&'a [u8]) -> Option<&'a [u8]> {
+        let at = part.iter().position(|byte| *byte == b'\\')?;
+        part.get(at.checked_add(1)?..)
+    }
+    entry.mode == TreeMode::Symlink
+        && (is_hfs_dot(entry.name, ".gitmodules")
+            || std::iter::successors(Some(entry.name), after_backslash)
+                .any(|part| is_ntfs_dot(part, b"gitmodules", b"gi7eba")))
 }
 
 /// `.git` or its `git~1` short name, then only dots and spaces up to the end or a `:` stream.
@@ -153,16 +224,55 @@ fn is_ntfs_dotgit(part: &[u8]) -> bool {
     }
     let short_name = || git(part).and_then(|rest| rest.strip_prefix(b"~1"));
     let rest = part.strip_prefix(b".").map_or_else(short_name, git);
-    rest.and_then(|rest| rest.split(|byte| *byte == b':').next())
+    rest.is_some_and(ntfs_tail)
+}
+
+/// Git's `is_ntfs_dot_generic`: `.` and `name`, its first six characters then `~1` to `~4`, or
+/// eight characters of a fallback short name: a prefix of `short` up to its sixth character,
+/// `~`, then digits not starting with `0`. Any case, then [`ntfs_tail`].
+fn is_ntfs_dot(part: &[u8], name: &[u8], short: &[u8]) -> bool {
+    fn strip<'a>(part: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+        part.split_at_checked(prefix.len())
+            .filter(|(head, _)| head.eq_ignore_ascii_case(prefix))
+            .map(|(_, rest)| rest)
+    }
+    if let Some(rest) = part.strip_prefix(b".").and_then(|rest| strip(rest, name)) {
+        return ntfs_tail(rest);
+    }
+    if let Some([b'~', b'1'..=b'4', rest @ ..]) = name.get(..6).and_then(|six| strip(part, six)) {
+        return ntfs_tail(rest);
+    }
+    let Some((head, rest)) = part.split_at_checked(8) else {
+        return false;
+    };
+    let Some(tilde) = head
+        .iter()
+        .position(|byte| *byte == b'~')
+        .filter(|at| *at <= 6)
+    else {
+        return false;
+    };
+    let (prefix, digits) = head.split_at(tilde);
+    short
+        .get(..tilde)
+        .is_some_and(|want| prefix.eq_ignore_ascii_case(want))
+        && matches!(digits, [b'~', b'1'..=b'9', more @ ..] if more.iter().all(u8::is_ascii_digit))
+        && ntfs_tail(rest)
+}
+
+/// Only dots and spaces up to the end or a `:` stream, which NTFS drops from a name.
+fn ntfs_tail(rest: &[u8]) -> bool {
+    rest.split(|byte| *byte == b':')
+        .next()
         .is_some_and(|rest| rest.iter().all(|byte| matches!(byte, b'.' | b' ')))
 }
 
-/// `.git` in any ASCII case once ignored code points are dropped. Malformed UTF-8 ends the name,
-/// as it does for git.
-fn is_hfs_dotgit(name: &[u8]) -> bool {
+/// Git's `is_hfs_dot_generic`: `dotted` in any ASCII case once ignored code points are dropped.
+/// Malformed UTF-8 ends the name, as it does for git.
+fn is_hfs_dot(name: &[u8], dotted: &str) -> bool {
     let valid = name.utf8_chunks().next().map_or("", |chunk| chunk.valid());
     let mut chars = valid.chars().filter(|char| !HFS_IGNORED.contains(char));
-    ".git".chars().all(|want| {
+    dotted.chars().all(|want| {
         chars
             .next()
             .is_some_and(|char| char.eq_ignore_ascii_case(&want))
@@ -196,4 +306,74 @@ pub fn encode_tree(entries: &[TreeEntry<'_>]) -> Vec<u8> {
         body.extend_from_slice(entry.oid.as_bytes());
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn streamed_checks_match_sorting_and_a_name_set() {
+        const MODES: [TreeMode; 4] = [
+            TreeMode::Tree,
+            TreeMode::Regular,
+            TreeMode::Symlink,
+            TreeMode::Gitlink,
+        ];
+        // Few short names, so files and directories of one name meet with others between.
+        let name = || -> Vec<u8> {
+            let len = rand::random_range(1..4);
+            (0..len)
+                .map(|_| {
+                    b"a-.0"
+                        .get(rand::random_range(0..4))
+                        .copied()
+                        .unwrap_or(b'a')
+                })
+                .collect()
+        };
+        let mut rejected = 0;
+        for _ in 0..20_000 {
+            let names: Vec<Vec<u8>> = (0..rand::random_range(0..8)).map(|_| name()).collect();
+            let mut entries: Vec<TreeEntry<'_>> = names
+                .iter()
+                .map(|name| TreeEntry {
+                    mode: MODES
+                        .get(rand::random_range(0..4))
+                        .copied()
+                        .unwrap_or(TreeMode::Tree),
+                    name,
+                    oid: Oid::Sha1(rand::random()),
+                })
+                .collect();
+            if rand::random() {
+                entries.sort_by(TreeEntry::git_cmp);
+            }
+            let mut body = Vec::new();
+            for entry in &entries {
+                body.extend_from_slice(entry.mode.stored().as_bytes());
+                body.push(b' ');
+                body.extend_from_slice(entry.name);
+                body.push(0);
+                body.extend_from_slice(entry.oid.as_bytes());
+            }
+            let expected = parse_tree(ObjectFormat::Sha1, &body).is_some_and(|entries| {
+                let mut names = HashSet::new();
+                entries
+                    .windows(2)
+                    .all(|pair| matches!(pair, [a, b] if a.git_cmp(b) == Ordering::Less))
+                    && entries.iter().all(|entry| names.insert(entry.name))
+                    && !entries.iter().any(gitmodules_symlink)
+            });
+            assert_eq!(
+                valid_tree(ObjectFormat::Sha1, &body),
+                expected,
+                "{entries:?}"
+            );
+            rejected += usize::from(!expected);
+        }
+        assert!(rejected > 0);
+    }
 }

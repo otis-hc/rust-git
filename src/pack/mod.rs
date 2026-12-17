@@ -9,7 +9,7 @@ pub use decode::{PackDecoder, Step};
 pub use ingest::ingest;
 pub(crate) use shallow::ShallowUpdate;
 pub use shallow::{Deepen, Shallow};
-pub use write::{PackOptions, PackStream, encode};
+pub use write::{PackOptions, PackStream, Tags, encode};
 
 use crate::object::ObjectKind;
 use crate::{Error, Oid, Result};

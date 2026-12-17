@@ -141,7 +141,7 @@ fn shallow_lines(remote: &Remote, shallow: &[Oid], deepen: Option<&Deepen>) -> R
 pub async fn local_haves<S: Store + Sync>(store: &S, limit: usize) -> Result<Vec<Oid>> {
     let mut tips = Vec::new();
     for oid in store.refs().await?.into_values() {
-        if let Some((peeled, ObjectKind::Commit)) = walk::peel(store, oid).await? {
+        if let Some((peeled, ObjectKind::Commit)) = walk::peel_ref(store, oid).await? {
             tips.push(peeled);
         }
     }

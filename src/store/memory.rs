@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use super::{BlockingStore, BlockingTransaction, Info};
@@ -14,8 +15,15 @@ struct Repo {
     head: Option<String>,
     refs: BTreeMap<String, Oid>,
     objects: Objects,
-    /// Bumped by every finished transaction that changed refs or `HEAD`, or removed objects.
-    version: u64,
+    versions: Versions,
+}
+
+/// How many finished transactions changed each part of a repository.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Versions {
+    refs: u64,
+    inserts: u64,
+    removals: u64,
 }
 
 /// A repository held in memory, for tests and short-lived clones. Clones share it.
@@ -38,12 +46,13 @@ pub struct MemoryStore {
     repo: Arc<RwLock<Repo>>,
 }
 
-/// A change to a [`MemoryStore`]. [`finish`](BlockingTransaction::finish) fails if this one
-/// changed refs or removed objects and another that did either finished since it began.
+/// A change to a [`MemoryStore`]. [`finish`](BlockingTransaction::finish) fails if another
+/// that finished since this one began removed objects, or changed refs while this one did
+/// too, or changed anything while this one removed objects.
 #[derive(Debug)]
 pub struct MemoryTransaction {
     store: MemoryStore,
-    version: u64,
+    versions: Versions,
     head: Option<String>,
     refs: BTreeMap<String, Oid>,
     refs_changed: bool,
@@ -71,7 +80,7 @@ impl MemoryStore {
         let repo = self.repo.read().unwrap_or_else(PoisonError::into_inner);
         MemoryTransaction {
             store: self.clone(),
-            version: repo.version,
+            versions: repo.versions,
             head: repo.head.clone(),
             refs: repo.refs.clone(),
             refs_changed: false,
@@ -190,6 +199,12 @@ impl BlockingTransaction for MemoryTransaction {
         {
             return Ok(false);
         }
+        RefUpdate::check_names(updates, |from| {
+            let from = (Bound::Included(from.to_owned()), Bound::Unbounded);
+            self.refs
+                .range::<String, _>(from)
+                .map(|(name, _)| Ok(name.clone()))
+        })?;
         for update in updates {
             match update.new {
                 Some(new) => self.refs.insert(update.name.clone(), new),
@@ -227,21 +242,32 @@ impl BlockingTransaction for MemoryTransaction {
             .repo
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        // A transaction that moved refs meanwhile may have pointed one at a removed object.
-        if self.refs_changed || !self.removed.is_empty() {
-            if repo.version != self.version {
-                return Err(Error::store("refs changed during the transaction"));
-            }
-            repo.version = repo.version.wrapping_add(1);
+        // Objects added or refs moved meanwhile may link to the objects removed, and the
+        // reverse; refs moved meanwhile would be overwritten.
+        let (now, then) = (repo.versions, self.versions);
+        let inserted = !self.objects.is_empty();
+        let removed = !self.removed.is_empty();
+        if (removed && now != then)
+            || ((inserted || self.refs_changed) && now.removals != then.removals)
+            || (self.refs_changed && now.refs != then.refs)
+        {
+            return Err(Error::store("conflicting change during the transaction"));
         }
         if self.refs_changed {
+            repo.versions.refs = now.refs.wrapping_add(1);
             repo.refs = self.refs;
             repo.head = self.head;
         }
-        for oid in &self.removed {
-            repo.objects.remove(oid);
+        if removed {
+            repo.versions.removals = now.removals.wrapping_add(1);
+            for oid in &self.removed {
+                repo.objects.remove(oid);
+            }
         }
-        repo.objects.extend(self.objects);
+        if inserted {
+            repo.versions.inserts = now.inserts.wrapping_add(1);
+            repo.objects.extend(self.objects);
+        }
         drop(repo);
         Ok(())
     }

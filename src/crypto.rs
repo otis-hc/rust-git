@@ -3,6 +3,10 @@
 
 use crate::{Error, ObjectFormat, Oid, Result};
 
+/// CRC-32 as zip and git's pack indexes use it.
+pub(crate) static CRC32: crc_turbo_rs::Crc<u32> =
+    crc_turbo_rs::Crc::new(&crc_turbo_rs::catalogue::CRC_32_ISO_HDLC);
+
 #[cfg(not(any(feature = "glomar", feature = "rustcrypto")))]
 compile_error!("enable one hash backend: `glomar` or `rustcrypto`");
 

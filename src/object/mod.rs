@@ -11,7 +11,7 @@ pub use identity::Identity;
 pub use tag::Tag;
 pub use tree::{TreeEntry, TreeMode, encode_tree, parse_tree};
 
-use tree::canonical;
+use tree::{Entries, valid_tree};
 
 use std::cell::RefCell;
 
@@ -124,7 +124,8 @@ pub fn hash(format: ObjectFormat, kind: ObjectKind, body: &[u8]) -> Result<Oid> 
 }
 
 /// Whether `body` parses as `kind` and links only to objects of `format`, and a tree's
-/// entries are in git's order with no name twice.
+/// entries are in git's order with no name twice and no symlink named as `.gitmodules`, as
+/// git's fsck requires.
 #[must_use]
 pub fn valid(format: ObjectFormat, kind: ObjectKind, body: &[u8]) -> bool {
     match kind {
@@ -135,7 +136,7 @@ pub fn valid(format: ObjectFormat, kind: ObjectKind, body: &[u8]) -> bool {
                     .iter()
                     .all(|parent| parent.format() == format)
         }),
-        ObjectKind::Tree => parse_tree(format, body).is_some_and(|entries| canonical(&entries)),
+        ObjectKind::Tree => valid_tree(format, body),
         ObjectKind::Blob => true,
         ObjectKind::Tag => Tag::parse(body).is_some_and(|tag| tag.object.format() == format),
     }
@@ -152,40 +153,66 @@ pub fn links(
     kind: ObjectKind,
     body: &[u8],
 ) -> Result<Vec<(Oid, ObjectKind)>> {
-    Ok(match kind {
-        ObjectKind::Blob => Vec::new(),
-        ObjectKind::Tree => parse_tree(format, body)
-            .ok_or(Error::Invalid("tree"))?
-            .into_iter()
-            .filter(|entry| entry.mode != TreeMode::Gitlink)
-            .map(|entry| (entry.oid, entry.mode.kind()))
-            .collect(),
-        ObjectKind::Commit => {
-            let commit = Commit::parse(body).ok_or(Error::Invalid("commit"))?;
-            std::iter::once((commit.tree, ObjectKind::Tree))
-                .chain(
-                    commit
-                        .parents
-                        .into_iter()
-                        .map(|parent| (parent, ObjectKind::Commit)),
-                )
-                .collect()
+    Links::new(format, kind, body)?.collect()
+}
+
+/// [`links`] one at a time, so a large tree's needn't be held at once.
+#[derive(Debug)]
+pub(crate) enum Links<'a> {
+    Tree(Entries<'a>),
+    Listed(std::vec::IntoIter<(Oid, ObjectKind)>),
+}
+
+impl<'a> Links<'a> {
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if `body` isn't a commit or tag of `kind`; a malformed tree fails
+    /// where it breaks.
+    pub(crate) fn new(format: ObjectFormat, kind: ObjectKind, body: &'a [u8]) -> Result<Self> {
+        Ok(match kind {
+            ObjectKind::Blob => Self::Listed(Vec::new().into_iter()),
+            ObjectKind::Tree => Self::Tree(Entries::new(format, body)),
+            ObjectKind::Commit => {
+                let commit = Commit::parse(body).ok_or(Error::Invalid("commit"))?;
+                let parents = commit.parents.into_iter();
+                let links = std::iter::once((commit.tree, ObjectKind::Tree))
+                    .chain(parents.map(|parent| (parent, ObjectKind::Commit)));
+                Self::Listed(links.collect::<Vec<_>>().into_iter())
+            }
+            ObjectKind::Tag => {
+                let tag = Tag::parse(body).ok_or(Error::Invalid("tag"))?;
+                Self::Listed(vec![(tag.object, tag.kind)].into_iter())
+            }
+        })
+    }
+}
+
+impl Iterator for Links<'_> {
+    type Item = Result<(Oid, ObjectKind)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Listed(links) => links.next().map(Ok),
+            Self::Tree(entries) => loop {
+                match entries.next()? {
+                    None => return Some(Err(Error::Invalid("tree"))),
+                    Some(entry) if entry.mode == TreeMode::Gitlink => {}
+                    Some(entry) => return Some(Ok((entry.oid, entry.mode.kind()))),
+                }
+            },
         }
-        ObjectKind::Tag => {
-            let tag = Tag::parse(body).ok_or(Error::Invalid("tag"))?;
-            vec![(tag.object, tag.kind)]
-        }
-    })
+    }
 }
 
 /// `body` as one zlib stream, as loose objects and pack entries hold it.
 #[must_use]
 pub fn compress(body: &[u8]) -> Vec<u8> {
-    deflate_turbo::compress(
-        body,
-        deflate_turbo::Format::Zlib,
-        deflate_turbo::Level::DEFAULT,
-    )
+    // Reused, as building one zeroes tables far larger than most objects.
+    thread_local! {
+        static COMPRESSOR: RefCell<deflate_turbo::Compressor> =
+            RefCell::new(deflate_turbo::Compressor::new(deflate_turbo::Level::DEFAULT));
+    }
+    COMPRESSOR.with_borrow_mut(|c| c.compress(body, deflate_turbo::Format::Zlib))
 }
 
 /// Inflates a zlib stream that must hold exactly `size` bytes.
