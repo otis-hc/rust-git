@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use super::identity::RawIdentity;
 use super::{Identity, header, split_message};
 use crate::Oid;
 
@@ -38,29 +39,13 @@ impl Commit {
     /// `committer`, in git's order, so history reads as git reads it.
     #[must_use]
     pub fn parse(body: &[u8]) -> Option<Self> {
-        // Git's fsck refuses a NUL anywhere in a commit, message included.
-        if body.contains(&0) {
-            return None;
-        }
-        let (headers, message) = split_message(body)?;
-        let mut lines = headers.split(|byte| *byte == b'\n').peekable();
-        let tree = Oid::from_hex(lines.next()?.strip_prefix(b"tree ")?)?;
-        let mut parents = Vec::new();
-        while let Some(parent) = lines.next_if(|line| line.starts_with(b"parent ")) {
-            parents.push(Oid::from_hex(parent.strip_prefix(b"parent ")?)?);
-        }
-        let author = Identity::parse(lines.next()?.strip_prefix(b"author ")?)?;
-        let committer = Identity::parse(lines.next()?.strip_prefix(b"committer ")?)?;
-        // Continuation lines of multi-line headers such as `gpgsig` start with a space.
-        if !lines.all(|line| line.starts_with(b" ") || header(line).is_some()) {
-            return None;
-        }
+        let raw = RawCommit::parse(body)?;
         Some(Self {
-            tree,
-            parents,
-            author,
-            committer,
-            message: String::from_utf8_lossy(message).into_owned(),
+            tree: raw.tree,
+            parents: raw.parents,
+            author: raw.author.decode(),
+            committer: raw.committer.decode(),
+            message: String::from_utf8_lossy(raw.message).into_owned(),
         })
     }
 
@@ -83,6 +68,44 @@ impl Commit {
             self.author, self.committer, self.message
         );
         out.into_bytes()
+    }
+}
+
+/// A [`Commit`] whose text stays in the body, so checking or walking one copies none of it.
+pub(crate) struct RawCommit<'a> {
+    pub(crate) tree: Oid,
+    pub(crate) parents: Vec<Oid>,
+    author: RawIdentity<'a>,
+    pub(crate) committer: RawIdentity<'a>,
+    message: &'a [u8],
+}
+
+impl<'a> RawCommit<'a> {
+    pub(crate) fn parse(body: &'a [u8]) -> Option<Self> {
+        // Git's fsck refuses a NUL anywhere in a commit, message included.
+        if body.contains(&0) {
+            return None;
+        }
+        let (headers, message) = split_message(body)?;
+        let mut lines = headers.split(|byte| *byte == b'\n').peekable();
+        let tree = Oid::from_hex(lines.next()?.strip_prefix(b"tree ")?)?;
+        let mut parents = Vec::new();
+        while let Some(parent) = lines.next_if(|line| line.starts_with(b"parent ")) {
+            parents.push(Oid::from_hex(parent.strip_prefix(b"parent ")?)?);
+        }
+        let author = RawIdentity::parse(lines.next()?.strip_prefix(b"author ")?)?;
+        let committer = RawIdentity::parse(lines.next()?.strip_prefix(b"committer ")?)?;
+        // Continuation lines of multi-line headers such as `gpgsig` start with a space.
+        if !lines.all(|line| line.starts_with(b" ") || header(line).is_some()) {
+            return None;
+        }
+        Some(Self {
+            tree,
+            parents,
+            author,
+            committer,
+            message,
+        })
     }
 }
 

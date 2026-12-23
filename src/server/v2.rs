@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use super::upload::{ShallowArgs, unique};
-use super::{AGENT, Advertisement, MAX_REQUEST_IDS, oid_field};
+use super::{AGENT, Advertisement, MAX_REQUEST_IDS, find_ref, oid_field};
 use crate::pack::{PackOptions, Tags};
 use crate::pkt_line::{self, Packet};
 use crate::refs::valid_ref_name;
@@ -19,6 +19,9 @@ const MAX_ANSWER: usize = 8 << 20;
 /// Send [`Advertisement::upload_pack_v2`] first, to clients that asked for version 2: with
 /// the `Git-Protocol: version=2` header over smart HTTP, or `GIT_PROTOCOL` over SSH. Every
 /// command is answered on its own, so smart HTTP may use a new session per request.
+///
+/// One request can hold thousands of `fetch` commands, each planning its own pack. Over smart
+/// HTTP, stop after the first pack to bound that: git's clients send one command per request.
 ///
 /// ```
 /// # use rust_git::store::{MemoryStore, block_on};
@@ -81,9 +84,11 @@ impl CommandSession {
     /// wanted.
     #[must_use]
     pub fn new(advertisement: &Advertisement) -> Self {
-        let mut advertisement = advertisement.clone();
-        // `ls-refs` finds each prefix's refs by binary search.
-        advertisement.refs.sort_by(|a, b| a.name.cmp(&b.name));
+        let advertisement = Advertisement {
+            format: advertisement.format,
+            head: advertisement.head.clone(),
+            refs: advertisement.sorted_refs(),
+        };
         Self {
             advertised: advertisement
                 .refs
@@ -230,10 +235,7 @@ impl CommandSession {
             if !valid_ref_name(head) {
                 return Err(Error::Invalid("advertised HEAD"));
             }
-            let target = advertisement
-                .refs
-                .iter()
-                .find(|reference| reference.name == *head);
+            let target = find_ref(&advertisement.refs, head);
             let id = match target {
                 Some(target) => Some(target.oid.to_hex()),
                 None if unborn => Some("unborn".to_owned()),
@@ -332,8 +334,8 @@ impl CommandSession {
             pkt_line::encode(b"ready\n", out)?;
             pkt_line::delimiter(out);
         }
-        let refs: BTreeMap<String, Oid> = self.advertisement.ref_map();
-        let update = shallow.update(store, &wants, &refs, options.limit).await?;
+        let refs = &self.advertisement.refs;
+        let update = shallow.update(store, &wants, refs, options.limit).await?;
         if shallow.any() {
             pkt_line::encode(b"shallow-info\n", out)?;
             update.encode(out)?;

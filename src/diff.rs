@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use crate::object::{ObjectKind, TreeMode, parse_tree};
+use crate::object::{Entries, ObjectKind, TreeMode};
 use crate::store::Store;
 use crate::{Error, Oid, Result, walk};
 
@@ -60,8 +60,18 @@ pub fn is_binary(body: &[u8]) -> bool {
     body.iter().take(8000).any(|byte| *byte == 0)
 }
 
+/// Whether `body` has more than [`MAX_LINES`] lines.
+pub(crate) fn has_too_many_lines(body: &[u8]) -> bool {
+    let mut lines = body.split_inclusive(|byte| *byte == b'\n');
+    // Most files are too small to need counting.
+    body.len() > MAX_LINES && lines.nth(MAX_LINES).is_some()
+}
+
 /// The hunks that turn `old` into `new`, with `context` unchanged lines around each change;
 /// changes closer than twice that share a hunk.
+///
+/// Inputs of nothing but line breaks take about 60 times their size in memory, so bound the
+/// size of files a peer can have you diff.
 ///
 /// ```
 /// use rust_git::diff::{LineKind, hunks};
@@ -88,51 +98,48 @@ pub fn hunks<'a>(old: &'a [u8], new: &'a [u8], context: usize) -> Vec<Hunk<'a>> 
             _ => spans.push(index..index.saturating_add(1)),
         }
     }
-    // Where each op starts in the old and new files.
-    let mut at = Vec::with_capacity(ops.len().saturating_add(1));
-    let (mut i, mut j) = (0usize, 0usize);
-    for op in &ops {
-        at.push((i, j));
-        i = i.saturating_add(usize::from(*op != LineKind::Insert));
-        j = j.saturating_add(usize::from(*op != LineKind::Delete));
+    // Where the last hunk ended: its op, and its line in the old and new files.
+    let (mut at, mut i, mut j) = (0usize, 0usize, 0usize);
+    let mut hunks = Vec::with_capacity(spans.len());
+    for span in spans {
+        let start = span.start.saturating_sub(context);
+        let end = span.end.saturating_add(context).min(ops.len());
+        // Only context lies between hunks.
+        let skipped = start.saturating_sub(at);
+        (at, i, j) = (end, i.saturating_add(skipped), j.saturating_add(skipped));
+        let (old_start, new_start) = (i, j);
+        let mut lines = Vec::with_capacity(end.saturating_sub(start));
+        for op in ops.get(start..end).unwrap_or_default() {
+            let line = if *op == LineKind::Insert {
+                new.get(j)
+            } else {
+                old.get(i)
+            };
+            lines.extend(line.map(|line| (*op, *line)));
+            i = i.saturating_add(usize::from(*op != LineKind::Insert));
+            j = j.saturating_add(usize::from(*op != LineKind::Delete));
+        }
+        hunks.push(Hunk {
+            old: old_start..i,
+            new: new_start..j,
+            lines,
+        });
     }
-    at.push((i, j));
-    spans
-        .into_iter()
-        .map(|span| {
-            let start = span.start.saturating_sub(context);
-            let end = span.end.saturating_add(context).min(ops.len());
-            let (old_start, new_start) = at.get(start).copied().unwrap_or_default();
-            let (old_end, new_end) = at.get(end).copied().unwrap_or_default();
-            let lines = (start..end)
-                .filter_map(|index| {
-                    let (i, j) = at.get(index).copied()?;
-                    let kind = *ops.get(index)?;
-                    let text = if kind == LineKind::Insert {
-                        new.get(j)?
-                    } else {
-                        old.get(i)?
-                    };
-                    Some((kind, *text))
-                })
-                .collect();
-            Hunk {
-                old: old_start..old_end,
-                new: new_start..new_end,
-                lines,
-            }
-        })
-        .collect()
+    hunks
 }
 
-/// Myers steps an edit script may take per line of input, plus a floor once per operation,
+/// Myers steps an edit script may take per byte of input, plus a floor once per operation,
 /// before the search for the shortest one stops and what is left shows as deleted and
 /// inserted. Without a bound, large unrelated inputs take time quadratic in their length.
-const COST_PER_LINE: usize = 64;
+/// Counted in bytes, as a peer gets lines of one byte almost for free.
+const COST_PER_BYTE: usize = 2;
 pub(crate) const MIN_COST: usize = 1 << 24;
 
+/// The most lines a file is merged or blamed with. Each costs up to 60 bytes of memory.
+pub(crate) const MAX_LINES: usize = 1 << 21;
+
 /// An edit script from `old` to `new`, one op per line, where `Context` keeps a line. It is
-/// minimal unless finding that would cost more than a bound linear in the input.
+/// minimal unless finding that would cost more than a bound linear in the input's bytes.
 #[must_use]
 pub fn edits(old: &[&[u8]], new: &[&[u8]]) -> Vec<LineKind> {
     let mut budget = MIN_COST;
@@ -142,15 +149,33 @@ pub fn edits(old: &[&[u8]], new: &[&[u8]]) -> Vec<LineKind> {
 /// [`edits`], adding its share to `budget`, which operations diffing many inputs share so
 /// that [`MIN_COST`] is spent once, not per input.
 pub(crate) fn edits_within(old: &[&[u8]], new: &[&[u8]], budget: &mut usize) -> Vec<LineKind> {
+    let lines = old.len().saturating_add(new.len());
+    let bytes = old.iter().chain(new).map(|line| line.len());
+    let bytes = bytes.fold(0, usize::saturating_add);
+    *budget = budget.saturating_add(bytes.saturating_mul(COST_PER_BYTE));
+    let mut ops = Vec::with_capacity(lines);
+    let (prefix, old, new, suffix) = trim(old, new);
     // Comparing small ids is cheaper than comparing lines.
     let mut ids = HashMap::new();
     let old = intern(&mut ids, old);
     let new = intern(&mut ids, new);
-    let lines = old.len().saturating_add(new.len());
-    *budget = budget.saturating_add(lines.saturating_mul(COST_PER_LINE));
-    let mut ops = Vec::with_capacity(lines);
+    ops.extend(std::iter::repeat_n(LineKind::Context, prefix));
     diff(&old, &new, &mut ops, budget);
+    ops.extend(std::iter::repeat_n(LineKind::Context, suffix));
     ops
+}
+
+/// How many lines `a` and `b` start with in common, what is left of each, and how many they
+/// end with in common.
+fn trim<'a, T: PartialEq>(a: &'a [T], b: &'a [T]) -> (usize, &'a [T], &'a [T], usize) {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let a = a.get(prefix..).unwrap_or_default();
+    let b = b.get(prefix..).unwrap_or_default();
+    let ends = a.iter().rev().zip(b.iter().rev());
+    let suffix = ends.take_while(|(x, y)| x == y).count();
+    let a = a.get(..a.len().saturating_sub(suffix)).unwrap_or_default();
+    let b = b.get(..b.len().saturating_sub(suffix)).unwrap_or_default();
+    (prefix, a, b, suffix)
 }
 
 fn intern<'a>(ids: &mut HashMap<&'a [u8], u32>, lines: &[&'a [u8]]) -> Vec<u32> {
@@ -164,19 +189,7 @@ fn intern<'a>(ids: &mut HashMap<&'a [u8], u32>, lines: &[&'a [u8]]) -> Vec<u32> 
 }
 
 fn diff(a: &[u32], b: &[u32], ops: &mut Vec<LineKind>, budget: &mut usize) {
-    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let (a, b) = (
-        a.get(prefix..).unwrap_or_default(),
-        b.get(prefix..).unwrap_or_default(),
-    );
-    let suffix = a
-        .iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    let a = a.get(..a.len().saturating_sub(suffix)).unwrap_or_default();
-    let b = b.get(..b.len().saturating_sub(suffix)).unwrap_or_default();
+    let (prefix, a, b, suffix) = trim(a, b);
     ops.extend(std::iter::repeat_n(LineKind::Context, prefix));
     if let Some((x, y)) = middle_snake(a, b, budget) {
         diff(
@@ -349,25 +362,15 @@ pub(crate) async fn changes<S: Store + Sync>(
     limit: usize,
     submodules: bool,
 ) -> Result<Vec<FileChange>> {
-    type Entries = BTreeMap<Vec<u8>, (Oid, TreeMode)>;
-    async fn entries<S: Store + Sync>(
-        store: &S,
-        tree: Option<Oid>,
-        visited: &mut usize,
-    ) -> Result<Entries> {
-        let Some(tree) = tree else {
-            return Ok(Entries::new());
-        };
-        let body = walk::read_kind(store, tree, ObjectKind::Tree).await?;
-        let parsed = parse_tree(store.format(), &body).ok_or(Error::Corrupt("tree"))?;
-        *visited = visited.saturating_add(parsed.len());
-        Ok(parsed
-            .into_iter()
-            .map(|entry| (entry.name.to_vec(), (entry.oid, entry.mode)))
-            .collect())
+    type Side = Option<(Oid, TreeMode)>;
+    async fn tree_body<S: Store + Sync>(store: &S, tree: Option<Oid>) -> Result<Vec<u8>> {
+        match tree {
+            Some(tree) => walk::read_kind(store, tree, ObjectKind::Tree).await,
+            None => Ok(Vec::new()),
+        }
     }
-    let only = |entry: Option<&(Oid, TreeMode)>, tree: bool| {
-        entry.copied().filter(|(_, mode)| {
+    let only = |entry: Side, tree: bool| {
+        entry.filter(|(_, mode)| {
             (*mode == TreeMode::Tree) == tree && (submodules || *mode != TreeMode::Gitlink)
         })
     };
@@ -380,19 +383,26 @@ pub(crate) async fn changes<S: Store + Sync>(
         if old == new {
             continue;
         }
-        let (old, new) = (
-            entries(store, old, &mut visited).await?,
-            entries(store, new, &mut visited).await?,
-        );
-        if visited > limit {
-            return Err(Error::TooLarge("tree"));
+        let (old_body, new_body) = (tree_body(store, old).await?, tree_body(store, new).await?);
+        let mut entries: BTreeMap<&[u8], [Side; 2]> = BTreeMap::new();
+        for (side, body) in [&old_body, &new_body].into_iter().enumerate() {
+            for entry in Entries::new(store.format(), body) {
+                let entry = entry.ok_or(Error::Corrupt("tree"))?;
+                visited = visited.saturating_add(1);
+                if visited > limit {
+                    return Err(Error::TooLarge("tree"));
+                }
+                if let Some(slot) = entries.entry(entry.name).or_default().get_mut(side) {
+                    *slot = Some((entry.oid, entry.mode));
+                }
+            }
         }
-        let mut names: Vec<&Vec<u8>> = old.keys().chain(new.keys()).collect();
-        names.sort_unstable();
-        names.dedup();
-        for name in names {
+        for (name, [old, new]) in entries {
+            if old == new {
+                continue;
+            }
             let path = walk::join_path(&[&prefix, name], &mut budget)?;
-            let (old_tree, new_tree) = (only(old.get(name), true), only(new.get(name), true));
+            let (old_tree, new_tree) = (only(old, true), only(new, true));
             if old_tree != new_tree {
                 stack.push((
                     walk::join_path(&[&path, b"/"], &mut budget)?,
@@ -400,7 +410,7 @@ pub(crate) async fn changes<S: Store + Sync>(
                     new_tree.map(|(oid, _)| oid),
                 ));
             }
-            let (old_file, new_file) = (only(old.get(name), false), only(new.get(name), false));
+            let (old_file, new_file) = (only(old, false), only(new, false));
             if old_file != new_file {
                 changes.push(FileChange {
                     path,

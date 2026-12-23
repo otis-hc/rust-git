@@ -20,7 +20,7 @@ pub use memory::{MemoryStore, MemoryTransaction};
 #[cfg_attr(docsrs, doc(cfg(feature = "tachyon-db")))]
 pub use tachyon::{TachyonSnapshot, TachyonStore, TachyonTransaction};
 
-use crate::object::{Commit, Object, ObjectKind};
+use crate::object::{Commit, Object, ObjectKind, RawCommit};
 use crate::pack::Entry;
 use crate::refs::RefUpdate;
 use crate::{Error, ObjectFormat, Oid, Result};
@@ -71,6 +71,17 @@ impl CommitNode {
             time: commit.committer.time,
             generation: None,
         }
+    }
+
+    /// The node of the commit `body` holds, if it is one.
+    pub(crate) fn parse(body: &[u8]) -> Option<Self> {
+        let commit = RawCommit::parse(body)?;
+        Some(Self {
+            tree: commit.tree,
+            parents: commit.parents,
+            time: commit.committer.time,
+            generation: None,
+        })
     }
 }
 
@@ -360,9 +371,7 @@ fn commit_node(object: &Object) -> Result<CommitNode> {
     if object.kind != ObjectKind::Commit {
         return Err(Error::Corrupt("not a commit"));
     }
-    Commit::parse(&object.body)
-        .map(|commit| CommitNode::of(&commit))
-        .ok_or(Error::Corrupt("commit"))
+    CommitNode::parse(&object.body).ok_or(Error::Corrupt("commit"))
 }
 
 fn unsupported() -> Error {

@@ -7,7 +7,7 @@ use tachyon_db::{AsValue, Db, Key, ReadTxn, Ref, TableDef, Value, WriteTxn, reco
 
 use super::{BlockingStore, BlockingTransaction, CommitNode, Info, Stored};
 use crate::crypto::{CRC32, Checksum};
-use crate::object::{self, Commit, Object, ObjectKind, TreeMode, parse_tree};
+use crate::object::{self, Object, ObjectKind, TreeMode, parse_tree};
 use crate::pack::Entry;
 use crate::refs::{RefUpdate, valid_ref_name};
 use crate::{Error, ObjectFormat, Oid, Result, delta};
@@ -824,11 +824,11 @@ impl Repo {
             }
             loaded.verified.store(true, Ordering::Relaxed);
         }
-        Ok(Some(Object {
-            oid,
-            kind: loaded.kind,
-            body: loaded.body.clone(),
-        }))
+        let kind = loaded.kind;
+        // The cache doesn't take large bodies, so those are moved out instead of copied.
+        let body =
+            Arc::try_unwrap(loaded).map_or_else(|cached| cached.body.clone(), |loaded| loaded.body);
+        Ok(Some(Object { oid, kind, body }))
     }
 
     fn stored(&self, source: &impl Source, oid: Oid) -> Result<Option<Stored>> {
@@ -894,8 +894,8 @@ impl Repo {
         if object.kind != ObjectKind::Commit {
             return Err(Error::Corrupt("not a commit"));
         }
-        Commit::parse(&object.body)
-            .map(|commit| Some(CommitNode::of(&commit)))
+        CommitNode::parse(&object.body)
+            .map(Some)
             .ok_or(Error::Corrupt("commit"))
     }
 
@@ -1204,8 +1204,8 @@ impl BlockingTransaction for TachyonTransaction {
             self.repo.cache().insert(entry.oid, &loaded);
         }
         if entry.kind == ObjectKind::Commit {
-            let commit = Commit::parse(entry.body).ok_or(Error::Corrupt("commit"))?;
-            self.commits.insert(entry.oid, CommitNode::of(&commit));
+            let node = CommitNode::parse(entry.body).ok_or(Error::Corrupt("commit"))?;
+            self.commits.insert(entry.oid, node);
         }
         Ok(())
     }

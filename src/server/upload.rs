@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
-use super::{Advertisement, MAX_REQUEST_IDS, oid_field};
+use super::{AdvertisedRef, Advertisement, MAX_REQUEST_IDS, find_ref, oid_field};
 use crate::pack::{Deepen, PackOptions, PackStream, Shallow, ShallowUpdate, Tags};
 use crate::pkt_line::{self, Packet};
 use crate::store::Store;
@@ -38,7 +38,8 @@ const MAX_BUFFER: usize = 8 << 20;
 pub struct UploadSession {
     format: ObjectFormat,
     advertised: HashSet<Oid>,
-    refs: BTreeMap<String, Oid>,
+    /// Sorted by name, for `deepen-not`.
+    refs: Vec<AdvertisedRef>,
     wants: Vec<Oid>,
     shallow: ShallowArgs,
     update: ShallowUpdate,
@@ -96,7 +97,7 @@ impl UploadSession {
                 .iter()
                 .flat_map(|reference| std::iter::once(reference.oid).chain(reference.peeled))
                 .collect(),
-            refs: advertisement.ref_map(),
+            refs: advertisement.sorted_refs(),
             wants: Vec::new(),
             shallow: ShallowArgs::default(),
             update: ShallowUpdate::default(),
@@ -333,12 +334,25 @@ impl ShallowArgs {
         &self,
         store: &S,
         wants: &[Oid],
-        refs: &BTreeMap<String, Oid>,
+        refs: &[AdvertisedRef],
         limit: usize,
     ) -> Result<ShallowUpdate> {
         let deepen = self.deepen()?;
-        ShallowUpdate::new(store, wants, &self.receiver, deepen.as_ref(), refs, limit).await
+        let not = self
+            .not
+            .iter()
+            .map(|name| resolve_ref(refs, name).ok_or(Error::Invalid("deepen-not ref")))
+            .collect::<Result<Vec<_>>>()?;
+        ShallowUpdate::new(store, wants, &self.receiver, deepen.as_ref(), &not, limit).await
     }
+}
+
+/// A ref by its full name or as `git` abbreviates one.
+fn resolve_ref(refs: &[AdvertisedRef], name: &str) -> Option<Oid> {
+    ["", "refs/", "refs/tags/", "refs/heads/"]
+        .iter()
+        .find_map(|prefix| find_ref(refs, &format!("{prefix}{name}")))
+        .map(|reference| reference.oid)
 }
 
 impl ShallowUpdate {

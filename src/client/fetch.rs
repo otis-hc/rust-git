@@ -139,12 +139,13 @@ fn shallow_lines(remote: &Remote, shallow: &[Oid], deepen: Option<&Deepen>) -> R
 ///
 /// Backend failures.
 pub async fn local_haves<S: Store + Sync>(store: &S, limit: usize) -> Result<Vec<Oid>> {
-    let mut tips = Vec::new();
-    for oid in store.refs().await?.into_values() {
-        if let Some((peeled, ObjectKind::Commit)) = walk::peel_ref(store, oid).await? {
-            tips.push(peeled);
-        }
-    }
+    let ends = walk::peel_refs(store, &store.refs().await?).await?;
+    let tips: Vec<Oid> = ends
+        .into_iter()
+        .flatten()
+        .filter(|(_, kind)| *kind == ObjectKind::Commit)
+        .map(|(oid, _)| oid)
+        .collect();
     let mut log = Log::new(store, &tips).await?;
     let mut haves = Vec::new();
     while haves.len() < limit

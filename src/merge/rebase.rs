@@ -3,6 +3,9 @@ use crate::object::{self, Commit, Identity, ObjectKind};
 use crate::store::{Transaction, write_object};
 use crate::{Error, Oid, Result, diff, walk};
 
+/// Most characters of a subject in conflict markers, as every conflict repeats them.
+const MAX_LABEL_SUBJECT: usize = 100;
+
 /// What picking one commit made.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Picked {
@@ -63,7 +66,8 @@ async fn pick<T: Transaction + Send + Sync>(
         _ => return Err(Error::Invalid("picking a merge commit")),
     };
     let ours = tree_of(&*txn, onto).await?;
-    let theirs_label = format!("{commit} ({})", parsed.subject());
+    let subject: String = parsed.subject().chars().take(MAX_LABEL_SUBJECT).collect();
+    let theirs_label = format!("{commit} ({subject})");
     let labels = Labels {
         ours: &onto.to_hex(),
         theirs: &theirs_label,

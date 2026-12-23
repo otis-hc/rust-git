@@ -1,6 +1,6 @@
 //! Which commit last changed each line of a file, as `git blame --first-parent` tells.
 
-use crate::diff::{self, LineKind, edits_within, is_binary, lines};
+use crate::diff::{self, LineKind, edits_within, has_too_many_lines, is_binary, lines};
 use crate::object::{ObjectKind, TreeMode};
 use crate::store::Store;
 use crate::{Error, Oid, Result, walk};
@@ -17,8 +17,8 @@ pub struct Origin {
 /// The [`Origin`] of each line of `path` at `commit`, or `None` if it is not a file there.
 ///
 /// The walk follows first parents through at most `limit` commits; lines older than that are
-/// charged to the last commit reached. A file that was renamed, or binary in a parent, is
-/// blamed on the commit where the walk stopped.
+/// charged to the last commit reached. A file that was renamed, or in a parent is binary or
+/// over 2,097,152 lines, is blamed on the commit where the walk stopped.
 ///
 /// ```
 /// use rust_git::blame::blame;
@@ -47,7 +47,7 @@ pub struct Origin {
 ///
 /// # Errors
 ///
-/// [`Error::Missing`] for a hole in history, and backend failures and corrupt objects.
+/// [`Error::TooLarge`] past 2,097,152 lines, [`Error::Missing`] for a hole in history, and backend failures and corrupt objects.
 pub async fn blame<S: Store + Sync>(
     store: &S,
     commit: Oid,
@@ -59,6 +59,9 @@ pub async fn blame<S: Store + Sync>(
         return Ok(None);
     };
     let body = walk::read_kind(store, blob, ObjectKind::Blob).await?;
+    if has_too_many_lines(&body) {
+        return Err(Error::TooLarge("lines to blame"));
+    }
     let count = lines(&body).len();
     let mut origins: Vec<Origin> = (0..count).map(|line| Origin { commit, line }).collect();
     // Where each still-traced line sits in `current`, the version of the file at `at`.
@@ -79,7 +82,7 @@ pub async fn blame<S: Store + Sync>(
             continue;
         }
         let parent_body = walk::read_kind(store, parent_blob, ObjectKind::Blob).await?;
-        if is_binary(&parent_body) {
+        if is_binary(&parent_body) || has_too_many_lines(&parent_body) {
             break;
         }
         let in_parent = parent_lines(&parent_body, &current, &mut budget);

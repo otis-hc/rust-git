@@ -2,6 +2,7 @@
 //! reach hidden history or exhaust the server.
 
 use rust_git::archive::{Archive, ArchiveFormat, ArchiveOptions};
+use rust_git::blame::blame;
 use rust_git::client::Remote;
 use rust_git::merge::{self, Labels};
 use rust_git::object::{self, Commit, Identity, ObjectKind, Tag, TreeEntry, TreeMode, encode_tree};
@@ -12,6 +13,7 @@ use rust_git::server::{AdvertisedRef, Advertisement, CommandSession, apply_updat
 #[cfg(feature = "tachyon-db")]
 use rust_git::store::TachyonStore;
 use rust_git::store::{MemoryStore, Transaction, block_on, write_object};
+use rust_git::walk::Log;
 use rust_git::{Error, ObjectFormat, Oid, Result};
 
 const FORMAT: ObjectFormat = ObjectFormat::Sha256;
@@ -328,6 +330,10 @@ fn tree_of<T: Transaction + Send>(txn: &mut T, entries: &[(TreeMode, &[u8], Oid)
 fn commit_of<T: Transaction + Send>(txn: &mut T, parents: Vec<Oid>) -> Result<Oid> {
     let file = random_blob(txn)?;
     let tree = tree_of(txn, &[(TreeMode::Regular, b"file", file)])?;
+    commit_of_tree(txn, tree, parents)
+}
+
+fn commit_of_tree<T: Transaction + Send>(txn: &mut T, tree: Oid, parents: Vec<Oid>) -> Result<Oid> {
     let who = Identity {
         name: "A U Thor".into(),
         email: "author@example.com".into(),
@@ -538,11 +544,13 @@ fn archives_of_tree_bombs_stop_at_the_limit() -> Result<()> {
 }
 
 #[test]
-fn tags_nested_past_peeling_leave_the_repository_fetchable() -> Result<()> {
+fn tags_past_peeling_leave_the_repository_fetchable() -> Result<()> {
     let store = MemoryStore::new(FORMAT);
     let mut txn = store.begin();
     let main = commit_of(&mut txn, Vec::new())?;
     let (mut object, mut kind) = (main, ObjectKind::Commit);
+    // Every tag of one deep chain has a ref, and so has one too large to peel.
+    let mut refs = vec![("refs/heads/main".to_owned(), main, None)];
     for depth in 0..rand::random_range(16..40) {
         let tag = Tag {
             object,
@@ -555,24 +563,86 @@ fn tags_nested_past_peeling_leave_the_repository_fetchable() -> Result<()> {
             block_on(write_object(&mut txn, ObjectKind::Tag, &tag.to_bytes()))?,
             ObjectKind::Tag,
         );
+        refs.push((
+            format!("refs/tags/{depth:02}"),
+            object,
+            (depth < 15).then_some(main),
+        ));
     }
-    let updates =
-        [("refs/heads/main", main), ("refs/tags/deep", object)].map(|(name, new)| RefUpdate {
-            name: name.into(),
+    let large = Tag {
+        object: main,
+        kind: ObjectKind::Commit,
+        name: "large".into(),
+        tagger: None,
+        message: "a".repeat(1 << 20),
+    };
+    let large = block_on(write_object(&mut txn, ObjectKind::Tag, &large.to_bytes()))?;
+    refs.push(("refs/tags/large".to_owned(), large, None));
+    let updates: Vec<RefUpdate> = refs
+        .iter()
+        .map(|(name, new, _)| RefUpdate {
+            name: name.clone(),
             old: None,
-            new: Some(new),
-        });
+            new: Some(*new),
+        })
+        .collect();
     assert!(block_on(txn.update_refs(&updates))?);
     block_on(txn.finish())?;
 
     let advertisement = block_on(Advertisement::load(&store))?;
-    assert!(
-        advertisement
-            .refs
-            .iter()
-            .all(|reference| reference.peeled.is_none())
-    );
+    let advertised: Vec<_> = advertisement
+        .refs
+        .into_iter()
+        .map(|reference| (reference.name, reference.oid, reference.peeled))
+        .collect();
+    assert_eq!(advertised, refs);
     assert_eq!(block_on(rust_git::client::local_haves(&store, 2))?, [main]);
+    Ok(())
+}
+
+#[test]
+fn files_of_countless_lines_are_neither_merged_nor_blamed() -> Result<()> {
+    let store = MemoryStore::new(FORMAT);
+    let mut txn = store.begin();
+    let mut sides = Vec::new();
+    for first in [&b"base"[..], b"ours", b"theirs"] {
+        let body = [first, &b"\n".repeat((1 << 21) + 1)].concat();
+        let blob = block_on(write_object(&mut txn, ObjectKind::Blob, &body))?;
+        let entries = [(TreeMode::Regular, &b"f"[..], blob)];
+        sides.push(tree_of(&mut txn, &entries)?);
+    }
+    let [base, ours, theirs] = sides[..] else {
+        return Err(Error::Invalid("sides"));
+    };
+    let labels = Labels {
+        ours: "ours",
+        theirs: "theirs",
+    };
+    let merged = block_on(merge::trees(&mut txn, Some(base), ours, theirs, labels, 10))?;
+    assert_eq!((merged.tree, merged.conflicts.len()), (ours, 1));
+
+    let commit = commit_of_tree(&mut txn, ours, vec![])?;
+    let blamed = block_on(blame(&txn, commit, "f", 10));
+    assert!(matches!(blamed, Err(Error::TooLarge(_))));
+    Ok(())
+}
+
+#[test]
+fn a_log_of_a_path_nothing_touches_stops_at_its_limit() -> Result<()> {
+    let store = MemoryStore::new(FORMAT);
+    let mut txn = store.begin();
+    let mut tip = commit_of(&mut txn, vec![])?;
+    let commits = rand::random_range(2..50);
+    for _ in 1..commits {
+        tip = commit_of(&mut txn, vec![tip])?;
+    }
+    block_on(txn.finish())?;
+    let first = |limit| -> Result<_> {
+        let log = block_on(Log::new(&store, &[tip]))?;
+        block_on(log.path("absent").limit(limit).next(&store))
+    };
+    assert_eq!(first(commits)?, None);
+    assert!(matches!(first(commits - 1), Err(Error::TooLarge(_))));
     Ok(())
 }
 

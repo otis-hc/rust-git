@@ -32,6 +32,8 @@ struct Change {
 /// Changes that overlap or touch conflict unless both sides made the same one. Lines both
 /// sides share within a conflict are left out of it, splitting it where they fall.
 ///
+/// Takes as much memory for files of many short lines as [`diff::hunks`] does.
+///
 /// ```
 /// use rust_git::merge::{self, Labels};
 ///

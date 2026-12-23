@@ -21,9 +21,6 @@ pub use receive::{PushCommands, PushRequest, apply_updates, receive};
 pub use upload::{PackRequest, UploadSession};
 pub use v2::CommandSession;
 
-use std::collections::BTreeMap;
-
-use crate::object::ObjectKind;
 use crate::refs::valid_ref_name;
 use crate::store::Store;
 use crate::{Error, ObjectFormat, Oid, Result, pkt_line, walk};
@@ -64,16 +61,17 @@ impl Advertisement {
     ///
     /// Backend failures and corrupt tags.
     pub async fn load<S: Store + Sync>(store: &S) -> Result<Self> {
-        let mut refs = Vec::new();
-        for (name, oid) in store.refs().await? {
-            let peeled = match store.info(oid).await?.map(|info| info.kind) {
-                Some(ObjectKind::Tag) => {
-                    walk::peel_ref(store, oid).await?.map(|(peeled, _)| peeled)
-                }
-                _ => None,
-            };
-            refs.push(AdvertisedRef { name, oid, peeled });
-        }
+        let refs = store.refs().await?;
+        let ends = walk::peel_refs(store, &refs).await?;
+        let refs = refs
+            .into_iter()
+            .zip(ends)
+            .map(|((name, oid), end)| AdvertisedRef {
+                name,
+                oid,
+                peeled: end.map(|(end, _)| end).filter(|end| *end != oid),
+            })
+            .collect();
         Ok(Self {
             format: store.format(),
             head: store.head().await?,
@@ -134,11 +132,11 @@ impl Advertisement {
         self.encode("git-receive-pack", http, &caps, lines)
     }
 
-    fn ref_map(&self) -> BTreeMap<String, Oid> {
-        self.refs
-            .iter()
-            .map(|reference| (reference.name.clone(), reference.oid))
-            .collect()
+    /// A copy of the refs in name order, which a caller may have changed, for [`find_ref`].
+    fn sorted_refs(&self) -> Vec<AdvertisedRef> {
+        let mut refs = self.refs.clone();
+        refs.sort_by(|a, b| a.name.cmp(&b.name));
+        refs
     }
 
     fn encode<'a>(
@@ -175,6 +173,12 @@ impl Advertisement {
         pkt_line::flush(&mut out);
         Ok(out)
     }
+}
+
+/// The ref called `name` in `refs`, sorted by name.
+fn find_ref<'a>(refs: &'a [AdvertisedRef], name: &str) -> Option<&'a AdvertisedRef> {
+    let at = refs.binary_search_by(|reference| reference.name.as_str().cmp(name));
+    refs.get(at.ok()?)
 }
 
 /// Inflates a gzip body (RFC 1952), as git sends larger smart HTTP fetch requests with

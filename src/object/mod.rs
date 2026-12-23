@@ -6,12 +6,14 @@ mod tag;
 mod tree;
 
 pub use commit::Commit;
-pub(crate) use commit::rewrite as rewrite_commit;
+pub(crate) use commit::{RawCommit, rewrite as rewrite_commit};
 pub use identity::Identity;
+pub(crate) use tag::RawTag;
 pub use tag::Tag;
+pub(crate) use tree::Entries;
 pub use tree::{TreeEntry, TreeMode, encode_tree, parse_tree};
 
-use tree::{Entries, valid_tree};
+use tree::valid_tree;
 
 use std::cell::RefCell;
 
@@ -129,7 +131,7 @@ pub fn hash(format: ObjectFormat, kind: ObjectKind, body: &[u8]) -> Result<Oid> 
 #[must_use]
 pub fn valid(format: ObjectFormat, kind: ObjectKind, body: &[u8]) -> bool {
     match kind {
-        ObjectKind::Commit => Commit::parse(body).is_some_and(|commit| {
+        ObjectKind::Commit => RawCommit::parse(body).is_some_and(|commit| {
             commit.tree.format() == format
                 && commit
                     .parents
@@ -138,7 +140,7 @@ pub fn valid(format: ObjectFormat, kind: ObjectKind, body: &[u8]) -> bool {
         }),
         ObjectKind::Tree => valid_tree(format, body),
         ObjectKind::Blob => true,
-        ObjectKind::Tag => Tag::parse(body).is_some_and(|tag| tag.object.format() == format),
+        ObjectKind::Tag => RawTag::parse(body).is_some_and(|tag| tag.object.format() == format),
     }
 }
 
@@ -173,14 +175,14 @@ impl<'a> Links<'a> {
             ObjectKind::Blob => Self::Listed(Vec::new().into_iter()),
             ObjectKind::Tree => Self::Tree(Entries::new(format, body)),
             ObjectKind::Commit => {
-                let commit = Commit::parse(body).ok_or(Error::Invalid("commit"))?;
+                let commit = RawCommit::parse(body).ok_or(Error::Invalid("commit"))?;
                 let parents = commit.parents.into_iter();
                 let links = std::iter::once((commit.tree, ObjectKind::Tree))
                     .chain(parents.map(|parent| (parent, ObjectKind::Commit)));
                 Self::Listed(links.collect::<Vec<_>>().into_iter())
             }
             ObjectKind::Tag => {
-                let tag = Tag::parse(body).ok_or(Error::Invalid("tag"))?;
+                let tag = RawTag::parse(body).ok_or(Error::Invalid("tag"))?;
                 Self::Listed(vec![(tag.object, tag.kind)].into_iter())
             }
         })

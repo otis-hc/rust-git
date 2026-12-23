@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use crate::object::ObjectKind;
 use crate::store::Store;
@@ -50,13 +50,13 @@ pub(crate) struct ShallowUpdate {
 impl ShallowUpdate {
     /// Works out the cut for a pack of `wants` to a receiver whose shallow commits are
     /// `receiver`, deepened by `deepen` if given. Shallow commits the store lacks are dropped,
-    /// as git does; `deepen-not` names resolve against `refs`.
+    /// as git does. `not` is what the names in [`Deepen::Exclude`] resolve to.
     pub(crate) async fn new<S: Store + Sync>(
         store: &S,
         wants: &[Oid],
         receiver: &[Oid],
         deepen: Option<&Deepen>,
-        refs: &BTreeMap<String, Oid>,
+        not: &[Oid],
         limit: usize,
     ) -> Result<Self> {
         let mut known = Vec::new();
@@ -90,12 +90,8 @@ impl ShallowUpdate {
                 let starts = reached_among(store, &tips, &known, limit).await?;
                 by_depth(store, &starts, depth.saturating_add(1), limit).await?
             }
-            Deepen::Exclude { since, not } => {
-                let not = not
-                    .iter()
-                    .map(|name| resolve_ref(refs, name).ok_or(Error::Invalid("deepen-not ref")))
-                    .collect::<Result<Vec<_>>>()?;
-                let excluded = commits(store, &not, limit).await?;
+            Deepen::Exclude { since, .. } => {
+                let excluded = commits(store, not, limit).await?;
                 by_exclusion(store, &tips, *since, &excluded, limit).await?
             }
         };
@@ -140,13 +136,6 @@ fn visit(seen: &mut HashSet<Oid>, oid: Oid, limit: usize) -> Result<bool> {
         return Err(Error::TooLarge("history"));
     }
     Ok(true)
-}
-
-/// A ref by its full name or as `git` abbreviates one.
-fn resolve_ref(refs: &BTreeMap<String, Oid>, name: &str) -> Option<Oid> {
-    ["", "refs/", "refs/tags/", "refs/heads/"]
-        .iter()
-        .find_map(|prefix| refs.get(&format!("{prefix}{name}")).copied())
 }
 
 /// Those of `targets` that `tips` reach, walking no further than them.

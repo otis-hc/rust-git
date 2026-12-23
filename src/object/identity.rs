@@ -17,6 +17,21 @@ impl Identity {
     /// Parses the value of an `author`, `committer` or `tagger` header.
     #[must_use]
     pub fn parse(value: &[u8]) -> Option<Self> {
+        RawIdentity::parse(value).map(RawIdentity::decode)
+    }
+}
+
+/// An [`Identity`] still in the header it was read from.
+#[derive(Clone, Copy)]
+pub(crate) struct RawIdentity<'a> {
+    name: &'a [u8],
+    email: &'a [u8],
+    pub(crate) time: i64,
+    offset: i16,
+}
+
+impl<'a> RawIdentity<'a> {
+    pub(super) fn parse(value: &'a [u8]) -> Option<Self> {
         let mut fields = value.rsplitn(3, |byte| *byte == b' ');
         let zone = fields.next()?;
         let time = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
@@ -25,11 +40,20 @@ impl Identity {
         let open = who.windows(2).rposition(|pair| pair == b" <")?;
         let email = who.get(open.checked_add(2)?..)?.strip_suffix(b">")?;
         Some(Self {
-            name: String::from_utf8_lossy(who.get(..open)?).into_owned(),
-            email: String::from_utf8_lossy(email).into_owned(),
+            name: who.get(..open)?,
+            email,
             time,
             offset,
         })
+    }
+
+    pub(super) fn decode(self) -> Identity {
+        Identity {
+            name: String::from_utf8_lossy(self.name).into_owned(),
+            email: String::from_utf8_lossy(self.email).into_owned(),
+            time: self.time,
+            offset: self.offset,
+        }
     }
 }
 

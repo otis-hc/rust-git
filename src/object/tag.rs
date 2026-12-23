@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use super::identity::RawIdentity;
 use super::{Identity, ObjectKind, header, split_message};
 use crate::Oid;
 
@@ -23,27 +24,13 @@ impl Tag {
     /// `tagger`, in git's order.
     #[must_use]
     pub fn parse(body: &[u8]) -> Option<Self> {
-        let (headers, message) = split_message(body)?;
-        let mut lines = headers.split(|byte| *byte == b'\n').peekable();
-        let object = Oid::from_hex(lines.next()?.strip_prefix(b"object ")?)?;
-        let kind = ObjectKind::from_name(lines.next()?.strip_prefix(b"type ")?)?;
-        let name = lines
-            .next()?
-            .strip_prefix(b"tag ")
-            .filter(|name| !name.is_empty())?;
-        let tagger = match lines.next_if(|line| line.starts_with(b"tagger ")) {
-            Some(line) => Some(Identity::parse(line.strip_prefix(b"tagger ")?)?),
-            None => None,
-        };
-        if !lines.all(|line| header(line).is_some()) {
-            return None;
-        }
+        let raw = RawTag::parse(body)?;
         Some(Self {
-            object,
-            kind,
-            name: String::from_utf8_lossy(name).into_owned(),
-            tagger,
-            message: String::from_utf8_lossy(message).into_owned(),
+            object: raw.object,
+            kind: raw.kind,
+            name: String::from_utf8_lossy(raw.name).into_owned(),
+            tagger: raw.tagger.map(RawIdentity::decode),
+            message: String::from_utf8_lossy(raw.message).into_owned(),
         })
     }
 
@@ -62,5 +49,41 @@ impl Tag {
         }
         let _ = write!(out, "\n{}", self.message);
         out.into_bytes()
+    }
+}
+
+/// A [`Tag`] whose text stays in the body, so checking or peeling one copies none of it.
+pub(crate) struct RawTag<'a> {
+    pub(crate) object: Oid,
+    pub(super) kind: ObjectKind,
+    name: &'a [u8],
+    tagger: Option<RawIdentity<'a>>,
+    message: &'a [u8],
+}
+
+impl<'a> RawTag<'a> {
+    pub(crate) fn parse(body: &'a [u8]) -> Option<Self> {
+        let (headers, message) = split_message(body)?;
+        let mut lines = headers.split(|byte| *byte == b'\n').peekable();
+        let object = Oid::from_hex(lines.next()?.strip_prefix(b"object ")?)?;
+        let kind = ObjectKind::from_name(lines.next()?.strip_prefix(b"type ")?)?;
+        let name = lines
+            .next()?
+            .strip_prefix(b"tag ")
+            .filter(|name| !name.is_empty())?;
+        let tagger = match lines.next_if(|line| line.starts_with(b"tagger ")) {
+            Some(line) => Some(RawIdentity::parse(line.strip_prefix(b"tagger ")?)?),
+            None => None,
+        };
+        if !lines.all(|line| header(line).is_some()) {
+            return None;
+        }
+        Some(Self {
+            object,
+            kind,
+            name,
+            tagger,
+            message,
+        })
     }
 }

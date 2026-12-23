@@ -64,9 +64,8 @@ impl RefUpdate {
     /// `refs/heads/a` beside `refs/heads/a/b`, which git can't hold side by side. `refs_from`
     /// iterates the names of the current refs from `name` on, in order, reading them lazily.
     ///
-    /// Each directory scan stops where its names do, and created refs can't be directories
-    /// of one another, so a batch reads each current ref at most once besides a lookup per
-    /// distinct directory of a created name.
+    /// Long names with many directories are cheap: a lookup skips every directory the ref it
+    /// finds rules out, and one shared with the last name isn't looked up again.
     pub(crate) fn check_names<I: Iterator<Item = Result<String>>>(
         updates: &[Self],
         refs_from: impl Fn(&str) -> I,
@@ -81,22 +80,29 @@ impl RefUpdate {
             .filter(|update| update.old.is_none() && update.new.is_some())
             .map(|update| update.name.as_str())
             .collect();
-        let exists = |name: &str| -> Result<bool> {
-            Ok(created.contains(name)
-                || (!deleted.contains(name)
-                    && refs_from(name)
-                        .next()
-                        .transpose()?
-                        .is_some_and(|found| found == name)))
-        };
         let conflict = Err(Error::Invalid("ref name conflicts with another ref"));
-        let mut checked = HashSet::new();
+        let mut last = "";
         for name in &created {
+            let mut unchecked = shared_len(last, name);
+            last = name;
             for (end, _) in name.match_indices('/') {
-                let parent = name.get(..end).unwrap_or_default();
-                if checked.insert(parent) && exists(parent)? {
+                if end < unchecked {
+                    continue;
+                }
+                let dir = name.get(..end).unwrap_or_default();
+                let found = refs_from(dir).next().transpose()?;
+                let Some(found) = found.filter(|found| found.starts_with(dir)) else {
+                    break;
+                };
+                let shared = shared_len(&found, name);
+                if shared == found.len()
+                    && name.as_bytes().get(shared) == Some(&b'/')
+                    && !deleted.contains(found.as_str())
+                {
                     return conflict;
                 }
+                // Shorter directories would have been found first.
+                unchecked = shared.saturating_add(1);
             }
             let dir = format!("{name}/");
             if created
@@ -118,6 +124,11 @@ impl RefUpdate {
         }
         Ok(())
     }
+}
+
+/// How many bytes `a` and `b` start with in common.
+fn shared_len(a: &str, b: &str) -> usize {
+    a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count()
 }
 
 /// How a push went, as `report-status` tells the client.
@@ -271,5 +282,80 @@ fn one_line(text: &str) -> Result<&str> {
         Err(Error::Invalid("report line break"))
     } else {
         Ok(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::ObjectFormat;
+
+    /// Checks a batch against `refs`, and returns how many lookups that took too.
+    fn check(refs: &BTreeSet<String>, updates: &[RefUpdate]) -> (bool, usize) {
+        let lookups = Cell::new(0usize);
+        let passed = RefUpdate::check_names(updates, |from| {
+            lookups.update(|count: usize| count.saturating_add(1));
+            refs.range(from.to_owned()..).map(|name| Ok(name.clone()))
+        });
+        (passed.is_ok(), lookups.get())
+    }
+
+    fn update(name: &str, exists: bool) -> RefUpdate {
+        let oid = Some(ObjectFormat::Sha256.null());
+        RefUpdate {
+            name: name.to_owned(),
+            old: oid.filter(|_| exists),
+            new: oid.filter(|_| !exists),
+        }
+    }
+
+    #[test]
+    fn a_batch_passes_only_if_no_created_ref_nests() {
+        // `!` sorts before `/`, and `0` after it.
+        let component = || match rand::random_range(0..4) {
+            0 => "a",
+            1 => "a!",
+            2 => "a0",
+            _ => "b",
+        };
+        let name = || {
+            let components = (0..rand::random_range(1..5)).map(|_| component());
+            format!("refs/{}", components.collect::<Vec<_>>().join("/"))
+        };
+        for _ in 0..20_000 {
+            let refs: BTreeSet<String> = (0..rand::random_range(0..6)).map(|_| name()).collect();
+            let touched: BTreeSet<String> = (0..rand::random_range(1..5)).map(|_| name()).collect();
+            let deleted = refs.iter().filter(|_| rand::random_ratio(1, 4));
+            let updates: Vec<RefUpdate> = touched
+                .difference(&refs)
+                .map(|name| update(name, false))
+                .chain(deleted.map(|name| update(name, true)))
+                .collect();
+            let is_deleted = |name: &str| updates.iter().any(|u| u.new.is_none() && u.name == name);
+            let created: Vec<&str> = touched.difference(&refs).map(String::as_str).collect();
+            let left = refs
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !is_deleted(name));
+            let nests = left.chain(created.iter().copied()).any(|a| {
+                created
+                    .iter()
+                    .any(|b| a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/")))
+            });
+            assert_eq!(check(&refs, &updates).0, !nests, "{refs:?} {updates:?}");
+        }
+    }
+
+    #[test]
+    fn deep_names_take_few_lookups() {
+        let updates: Vec<RefUpdate> = (0..100)
+            .map(|index| update(&format!("refs/{index}{}", "/a".repeat(500)), false))
+            .collect();
+        let refs = BTreeSet::from(["refs/0!".to_owned(), "refs/heads/main".to_owned()]);
+        let (passed, lookups) = check(&refs, &updates);
+        assert!(passed);
+        assert!(lookups <= 4 * updates.len(), "{lookups} lookups");
     }
 }

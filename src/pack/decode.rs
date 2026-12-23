@@ -343,7 +343,7 @@ impl<'a> PackDecoder<'a> {
         deltas.extend(deltas_on(&self.offset_deltas, index));
         // Deltas with deltas on them go last, so the rest are done before the chain moves on
         // and this base can be dropped.
-        deltas.sort_by_key(|delta| Reverse(deltas_on(&self.offset_deltas, *delta).next()));
+        deltas.sort_by_cached_key(|delta| Reverse(deltas_on(&self.offset_deltas, *delta).next()));
         let kept = !deltas.is_empty();
         if kept {
             self.held = self.held.saturating_add(body.len());
@@ -527,7 +527,9 @@ fn inflate(
             return Err(Error::Invalid("pack zlib stream"));
         }
         if keep {
-            output.resize(room.min(output.len().saturating_mul(2)), 0);
+            let grown = room.min(output.len().saturating_mul(2));
+            output.reserve_exact(grown.saturating_sub(output.len()));
+            output.resize(grown, 0);
         } else {
             discarded = discarded.saturating_add(written);
             written = 0;

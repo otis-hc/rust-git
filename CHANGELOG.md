@@ -8,6 +8,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## [0.4.1] - 2026-12-23
+
+### Added
+
+- `walk::Log::limit`: the most commits a log may read before it fails with
+  `Error::TooLarge`. With `path`, one `next` call could walk all of history,
+  with no way to bound it.
+
+### Changed
+
+- `PackStream` holds about 41 bytes per object of the pack while it streams,
+  and planning no longer lists every object twice. Peak memory for a pack of a
+  million objects went from about 370 to 210 MiB.
+- Walks, checks and peeling read commits and tags without copying their text,
+  which could take several times the object's size.
+- `diff::hunks`, `diff::edits` and `diff::trees` skip what both sides share
+  before hashing lines or building paths, and hunks take less memory. The
+  `diff` benchmark takes 12% less time (Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz).
+- Packs in side-band framing fill whole packets, instead of following each with
+  a 21-byte one.
+
+### Security
+
+- Pushing refs with long, deeply nested names took one lookup per directory:
+  one request of 64 MiB could cost 32 million lookups and over a GiB of memory.
+  Lookups now grow with the number of refs, not the depth of their names.
+- `CommandSession` searched every ref to answer each `ls-refs` for `HEAD`. One
+  8 MiB request against 20,000 refs took 14 s, and now takes 0.13 s.
+- `Advertisement::load` and `client::local_haves` read an annotated tag again
+  for every ref to it. They now read each once.
+- Annotated tags over 1 MiB are advertised without what they peel to, and
+  `include-tag` leaves them out, as every advertisement read them whole.
+  They can still be fetched by name.
+- `cherry_pick` and `rebase` put a commit's whole subject in every conflict
+  marker, so a 100 KB subject and 2,000 conflicts took 380 MiB. They now cut it
+  to 100 characters.
+- Diffs, merges and blame may search for a minimal edit script for a time that
+  grows with the bytes of their input, not its lines. Two files of 16 MiB full
+  of line breaks, 17 KB each in a pack, took 20 s to diff and now take 2.3 s.
+- `blame` fails with `Error::TooLarge` past 2,097,152 lines, and `merge::trees`,
+  `merge::commits`, `cherry_pick` and `rebase` treat such a file as a binary
+  one. Each line takes up to 60 bytes of memory, and a peer can send a million
+  lines in 1 KB.
+- Ordering the deltas of a pack searched a table on every comparison. A pack of
+  two million deltas resolves in 2.2 s instead of 5.7 s.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
@@ -308,3 +354,10 @@ compatible.
   already were, so printing a push report can't send escape sequences to a terminal.
 - Blame reads each commit once, tar.gz no longer allocates a 64 KiB buffer per
   entry, and tree sorting no longer allocates per comparison.
+
+[0.4.1]: https://crates.io/crates/rust-git/0.4.1
+[0.4.0]: https://crates.io/crates/rust-git/0.4.0
+[0.3.0]: https://crates.io/crates/rust-git/0.3.0
+[0.2.1]: https://crates.io/crates/rust-git/0.2.1
+[0.2.0]: https://crates.io/crates/rust-git/0.2.0
+[0.1.0]: https://crates.io/crates/rust-git/0.1.0

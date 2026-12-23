@@ -4,13 +4,14 @@ use super::{
     Shallow, write_entry_header, write_header, write_ofs_delta_header, write_ref_delta_header,
 };
 use crate::crypto::Checksum;
-use crate::object::{self, Object, ObjectKind, Tag, TreeMode, parse_tree};
+use crate::object::{self, Entries, Object, ObjectKind, RawTag, TreeMode};
 use crate::store::{Store, Stored};
 use crate::walk::{self, History};
 use crate::{Error, ObjectFormat, Oid, Result, pkt_line};
 
-/// Most pack data [`PackStream::next`] returns at once, before framing and the checksum.
-const CHUNK: usize = 64 * 1024;
+/// Most pack data [`PackStream::next`] returns at once, before framing and the checksum: what
+/// one side-band packet carries.
+const CHUNK: usize = pkt_line::MAX_DATA - 1;
 
 /// How a [`PackStream`] writes its pack.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,8 +52,10 @@ impl Default for PackOptions {
 }
 
 /// A pack of everything reachable from some tips but not from what the receiver has, produced
-/// a chunk at a time so it never sits whole in memory. Besides the chunk, it holds the one
-/// object it is writing.
+/// a chunk at a time so it never sits whole in memory.
+///
+/// Besides the chunk, it holds the one object it is writing, about 41 bytes per object of the
+/// pack and, for a thin pack, the ids of what the receiver has.
 ///
 /// Objects the store keeps packed are copied without recompressing; a delta whose base the
 /// receiver won't have is rebuilt and sent whole.
@@ -60,11 +63,12 @@ impl Default for PackOptions {
 pub struct PackStream<'s, S> {
     store: &'s S,
     options: PackOptions,
+    /// What the pack holds, sorted.
     objects: Vec<Oid>,
-    position: usize,
-    listed: HashSet<Oid>,
+    /// Where each object written so far starts, in the order of `objects`.
+    offsets: Vec<u64>,
+    /// What a thin pack's deltas may use as bases besides `objects`.
     receiver_has: HashSet<Oid>,
-    offsets: HashMap<Oid, u64>,
     /// Bytes not yet returned: the header, then each object's entry header and data.
     queued: VecDeque<Vec<u8>>,
     /// How much of the front of `queued` was returned.
@@ -93,17 +97,14 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
     ) -> Result<Self> {
         let limit = options.limit;
         let (tags, ends) = walk::peel_all(store, wants, limit).await?;
-        let mut listed: HashSet<Oid> = tags.iter().copied().collect();
-        let mut objects = tags;
+        let mut listed: HashSet<Oid> = tags.into_iter().collect();
         let (mut want_commits, mut want_trees) = (Vec::new(), Vec::new());
         for (oid, kind) in ends {
             match kind {
                 ObjectKind::Commit => want_commits.push(oid),
                 ObjectKind::Tree => want_trees.push(oid),
                 ObjectKind::Blob | ObjectKind::Tag => {
-                    if listed.insert(oid) {
-                        objects.push(oid);
-                    }
+                    listed.insert(oid);
                 }
             }
         }
@@ -129,17 +130,16 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
                 receiver_has.insert(*oid);
             } else {
                 lacking.push((*oid, mark.node.tree));
-                if listed.insert(*oid) {
-                    objects.push(*oid);
-                }
+                listed.insert(*oid);
             }
         }
-        if objects.len() > limit {
+        if listed.len() > limit {
             return Err(Error::TooLarge("pack object count"));
         }
         // Only the trees of had commits bordering what is sent need listing, for thin-pack
         // bases and to leave out what the receiver holds.
         let boundary: HashSet<Oid> = history.boundary().map(|(_, node)| node.tree).collect();
+        drop(history);
         for tree in boundary {
             list_tree(store, tree, &HashSet::new(), &mut receiver_has, limit).await?;
         }
@@ -160,27 +160,24 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
             }
         }
         for tree in want_trees {
-            objects.extend(list_tree(store, tree, &receiver_has, &mut listed, limit).await?);
-            if objects.len() > limit {
+            list_tree(store, tree, &receiver_has, &mut listed, limit).await?;
+            if listed.len() > limit {
                 return Err(Error::TooLarge("pack object count"));
             }
         }
         // Last, as `list_tree` takes a listed tree to have everything below it listed too.
-        for oid in introduced {
-            if listed.insert(oid) {
-                objects.push(oid);
-            }
-        }
+        listed.extend(introduced);
         if options.tags == Tags::Included {
-            for tag in tags_onto(store, &listed, &receiver_has, limit).await? {
-                if listed.insert(tag) {
-                    objects.push(tag);
-                }
-            }
+            let tags = tags_onto(store, &listed, &receiver_has, limit).await?;
+            listed.extend(tags);
         }
-        if objects.len() > limit {
+        if listed.len() > limit {
             return Err(Error::TooLarge("pack object count"));
         }
+        if !options.thin {
+            receiver_has = HashSet::new();
+        }
+        let mut objects: Vec<Oid> = listed.into_iter().collect();
         // Id order reads neighbouring keys together in most backends; reference deltas let a
         // pack hold its objects in any order.
         objects.sort_unstable();
@@ -189,11 +186,9 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
         Ok(Self {
             store,
             options,
+            offsets: Vec::with_capacity(objects.len()),
             objects,
-            position: 0,
-            listed,
             receiver_has,
-            offsets: HashMap::new(),
             end: len64(header.len()),
             queued: VecDeque::from([header]),
             taken: 0,
@@ -239,14 +234,13 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
             if pack.len() >= CHUNK {
                 break;
             }
-            let Some(oid) = self.objects.get(self.position).copied() else {
+            let Some(oid) = self.objects.get(self.offsets.len()).copied() else {
                 break;
             };
-            self.position = self.position.saturating_add(1);
             self.queue_object(oid).await?;
         }
         checksum.update(&pack);
-        let done = self.queued.is_empty() && self.position >= self.objects.len();
+        let done = self.queued.is_empty() && self.offsets.len() >= self.objects.len();
         if done {
             pack.extend_from_slice(checksum.finish()?.as_bytes());
         } else {
@@ -267,34 +261,44 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
     async fn queue_object(&mut self, oid: Oid) -> Result<()> {
         let start = self.end;
         let mut header = Vec::new();
-        let data = match self.store.stored(oid).await? {
-            Some(Stored {
-                base: Some(base),
-                len,
-                data,
-                ..
-            }) if self.options.ofs_delta && self.offsets.contains_key(&base) => {
-                let base_start = self.offsets.get(&base).copied().unwrap_or_default();
+        let stored = self.store.stored(oid).await?;
+        let base = stored.as_ref().and_then(|stored| stored.base);
+        let listed = base.and_then(|base| self.objects.binary_search(&base).ok());
+        let base_start = listed.and_then(|at| self.offsets.get(at).copied());
+        let data = match (stored, base_start) {
+            (
+                Some(Stored {
+                    base: Some(_),
+                    len,
+                    data,
+                    ..
+                }),
+                Some(base_start),
+            ) if self.options.ofs_delta => {
                 write_ofs_delta_header(len, start.saturating_sub(base_start), &mut header);
                 data
             }
-            Some(Stored {
-                base: Some(base),
-                len,
-                data,
-                ..
-            }) if self.listed.contains(&base)
-                || (self.options.thin && self.receiver_has.contains(&base)) =>
-            {
+            (
+                Some(Stored {
+                    base: Some(base),
+                    len,
+                    data,
+                    ..
+                }),
+                _,
+            ) if listed.is_some() || (self.options.thin && self.receiver_has.contains(&base)) => {
                 write_ref_delta_header(len, base, &mut header);
                 data
             }
-            Some(Stored {
-                kind,
-                base: None,
-                len,
-                data,
-            }) => {
+            (
+                Some(Stored {
+                    kind,
+                    base: None,
+                    len,
+                    data,
+                }),
+                _,
+            ) => {
                 write_entry_header(kind, len, &mut header);
                 data
             }
@@ -306,7 +310,7 @@ impl<'s, S: Store + Sync> PackStream<'s, S> {
         };
         let len = len64(header.len()).saturating_add(len64(data.len()));
         self.end = self.end.saturating_add(len);
-        self.offsets.insert(oid, start);
+        self.offsets.push(start);
         self.queued.extend([header, data]);
         Ok(())
     }
@@ -342,14 +346,15 @@ async fn tags_onto<S: Store + Sync>(
             if let Some(end) = ends.get(&oid) {
                 break *end;
             }
-            match store.info(oid).await?.map(|info| info.kind) {
-                Some(ObjectKind::Tag) => {
+            match store.info(oid).await? {
+                // One too large to peel stands for itself, as advertisements leave it unpeeled.
+                Some(info) if info.kind == ObjectKind::Tag && info.size <= walk::MAX_PEELED_TAG => {
                     if ends.len().saturating_add(chain.len()) >= limit {
                         return Err(Error::TooLarge("tag chain"));
                     }
                     chain.push(oid);
                     let body = read(store, oid, ObjectKind::Tag).await?;
-                    oid = Tag::parse(&body).ok_or(Error::Corrupt("tag"))?.object;
+                    oid = RawTag::parse(&body).ok_or(Error::Corrupt("tag"))?.object;
                 }
                 Some(_) => break Some(oid),
                 None => break None,
@@ -377,37 +382,42 @@ async fn read<S: Store + Sync>(store: &S, oid: Oid, kind: ObjectKind) -> Result<
 
 /// The trees and blobs below `root` in neither `skip` nor `seen`, which gains them. Blobs are
 /// named by their tree entries and never read.
+///
+/// # Errors
+///
+/// [`Error::TooLarge`] once it finds more than `limit`, [`Error::Corrupt`] for a broken tree,
+/// and backend failures.
 async fn list_tree<S: Store + Sync>(
     store: &S,
     root: Oid,
     skip: &HashSet<Oid>,
     seen: &mut HashSet<Oid>,
     limit: usize,
-) -> Result<Vec<Oid>> {
-    let mut found = Vec::new();
+) -> Result<()> {
+    let before = seen.len();
     let mut stack = vec![root];
     while let Some(tree) = stack.pop() {
         if skip.contains(&tree) || !seen.insert(tree) {
             continue;
         }
-        found.push(tree);
         let body = read(store, tree, ObjectKind::Tree).await?;
-        for entry in parse_tree(store.format(), &body).ok_or(Error::Corrupt("tree"))? {
+        for entry in Entries::new(store.format(), &body) {
+            let entry = entry.ok_or(Error::Corrupt("tree"))?;
             match entry.mode {
                 TreeMode::Tree => stack.push(entry.oid),
                 TreeMode::Gitlink => {}
                 TreeMode::Regular | TreeMode::Executable | TreeMode::Symlink => {
-                    if !skip.contains(&entry.oid) && seen.insert(entry.oid) {
-                        found.push(entry.oid);
+                    if !skip.contains(&entry.oid) {
+                        seen.insert(entry.oid);
                     }
                 }
             }
         }
-        if found.len() > limit {
+        if seen.len().saturating_sub(before) > limit {
             return Err(Error::TooLarge("pack object count"));
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// A pack of `objects`, whole and in order.

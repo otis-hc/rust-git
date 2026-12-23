@@ -1,14 +1,17 @@
 //! Revisions, trees and history over any [`Store`].
 
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 
-use crate::object::{ObjectKind, Tag, TreeMode, parse_tree};
+use crate::object::{Entries, ObjectKind, RawTag, TreeMode, parse_tree};
 use crate::pack::Shallow;
 use crate::store::{CommitNode, Store};
 use crate::{Error, Oid, Result};
 
 /// Most annotated tags [`peel`] follows to reach a non-tag.
 pub(crate) const MAX_TAGS: usize = 15;
+/// Largest annotated tag [`peel_refs`] reads. Every advertisement peels every tag, and a small
+/// push can store huge ones.
+pub(crate) const MAX_PEELED_TAG: u64 = 1 << 20;
 /// Most bytes of paths one tree walk builds, as shared subtrees can repeat long names.
 pub(crate) const MAX_PATH_BYTES: usize = 1 << 30;
 
@@ -92,7 +95,7 @@ pub(crate) async fn peel_all<S: Store + Sync>(
                     }
                     tags.push(oid);
                     let body = read_kind(store, oid, ObjectKind::Tag).await?;
-                    oid = Tag::parse(&body).ok_or(Error::Corrupt("tag"))?.object;
+                    oid = RawTag::parse(&body).ok_or(Error::Corrupt("tag"))?.object;
                 }
                 Some(kind) => {
                     ends.push((oid, kind));
@@ -105,16 +108,40 @@ pub(crate) async fn peel_all<S: Store + Sync>(
     Ok((tags, ends))
 }
 
-/// [`peel`], taking a chain too deep to follow as naming nothing. Peers can push or send one,
-/// and it must not break serving or fetching every other ref.
-pub(crate) async fn peel_ref<S: Store + Sync>(
+/// What each of `refs` peels to, in order, reading each tag once however many refs share it.
+/// A chain too deep to follow, or with a tag past [`MAX_PEELED_TAG`], names nothing: peers can
+/// push or send one, and it must not break serving or fetching every other ref.
+pub(crate) async fn peel_refs<S: Store + Sync>(
     store: &S,
-    oid: Oid,
-) -> Result<Option<(Oid, ObjectKind)>> {
-    match peel(store, oid).await {
-        Err(Error::TooLarge(_)) => Ok(None),
-        peeled => peeled,
+    refs: &BTreeMap<String, Oid>,
+) -> Result<Vec<Option<(Oid, ObjectKind)>>> {
+    // What each tag read names.
+    let mut named: HashMap<Oid, Oid> = HashMap::new();
+    let mut ends = Vec::with_capacity(refs.len());
+    for start in refs.values() {
+        let mut oid = *start;
+        let mut end = None;
+        for _ in 0..=MAX_TAGS {
+            if let Some(next) = named.get(&oid) {
+                oid = *next;
+                continue;
+            }
+            match store.info(oid).await? {
+                Some(info) if info.kind != ObjectKind::Tag => end = Some((oid, info.kind)),
+                Some(info) if info.size <= MAX_PEELED_TAG => {
+                    let body = read_kind(store, oid, ObjectKind::Tag).await?;
+                    let next = RawTag::parse(&body).ok_or(Error::Corrupt("tag"))?.object;
+                    named.insert(oid, next);
+                    oid = next;
+                    continue;
+                }
+                _ => {}
+            }
+            break;
+        }
+        ends.push(end);
     }
+    Ok(ends)
 }
 
 /// The object a revision names: `HEAD`, a full ref name, a branch or tag name, or a full
@@ -193,13 +220,12 @@ pub async fn tree_path<S: Store + Sync>(
             return Ok(None);
         }
         let body = read_kind(store, current.0, ObjectKind::Tree).await?;
-        let entries = parse_tree(store.format(), &body).ok_or(Error::Corrupt("tree"))?;
-        let Some(entry) = entries
-            .into_iter()
-            .find(|entry| entry.name == component.as_bytes())
-        else {
+        let found = Entries::new(store.format(), &body)
+            .find(|entry| entry.is_none_or(|entry| entry.name == component.as_bytes()));
+        let Some(entry) = found else {
             return Ok(None);
         };
+        let entry = entry.ok_or(Error::Corrupt("tree"))?;
         current = (entry.oid, entry.mode);
     }
     Ok(Some(current))
@@ -417,14 +443,15 @@ pub struct Log {
     frontier: BinaryHeap<(i64, u64, Oid)>,
     nodes: HashMap<Oid, CommitNode>,
     seen: HashSet<Oid>,
+    limit: usize,
     path: Option<PathFilter>,
 }
 
 #[derive(Debug)]
 struct PathFilter {
     path: String,
-    /// What the path held in each commit seen, so a commit is looked up once whether the walk
-    /// reaches it as itself or as a parent.
+    /// What the path held in the parents of commits walked, until the walk reaches them too, so
+    /// each commit is looked up once.
     held: HashMap<Oid, Option<(Oid, TreeMode)>>,
 }
 
@@ -439,6 +466,7 @@ impl Log {
             frontier: BinaryHeap::new(),
             nodes: HashMap::new(),
             seen: HashSet::new(),
+            limit: usize::MAX,
             path: None,
         };
         for root in roots {
@@ -457,9 +485,21 @@ impl Log {
         self
     }
 
+    /// Lets the walk read at most `commits` commits, shown or not; past that,
+    /// [`next`](Self::next) fails with [`Error::TooLarge`]. Without it, one call can walk all
+    /// of history to find a commit that changes [`path`](Self::path).
+    #[must_use]
+    pub const fn limit(mut self, commits: usize) -> Self {
+        self.limit = commits;
+        self
+    }
+
     async fn push<S: Store + Sync>(&mut self, store: &S, oid: Oid) -> Result<()> {
         if !self.seen.insert(oid) {
             return Ok(());
+        }
+        if self.seen.len() > self.limit {
+            return Err(Error::TooLarge("history"));
         }
         if let Some(node) = store.commit(oid).await? {
             self.frontier
@@ -473,7 +513,7 @@ impl Log {
     ///
     /// # Errors
     ///
-    /// Backend failures and corrupt objects.
+    /// [`Error::TooLarge`] past [`limit`](Self::limit), backend failures and corrupt objects.
     pub async fn next<S: Store + Sync>(&mut self, store: &S) -> Result<Option<(Oid, CommitNode)>> {
         while let Some((_, _, oid)) = self.frontier.pop() {
             let node = self.nodes.remove(&oid).ok_or(Error::Missing(oid))?;
@@ -497,6 +537,7 @@ impl Log {
             return Ok(true);
         };
         let current = filter.held(store, oid, node.tree).await?;
+        filter.held.remove(&oid);
         if node.parents.is_empty() {
             return Ok(current.is_some());
         }

@@ -11,8 +11,8 @@ type Side = Option<(Oid, TreeMode)>;
 
 /// Merges the changes `theirs` made to `base` into `ours`; `None` stands for an empty base.
 ///
-/// A file both sides changed gets its lines merged unless it is binary, a symlink or a
-/// submodule; then ours stays. A file one side changed and the other deleted keeps the change.
+/// A file both sides changed gets its lines merged unless it is binary, a symlink, a
+/// submodule or longer than 2,097,152 lines; then it conflicts and ours stays. A file one side changed and the other deleted keeps the change.
 ///
 /// # Errors
 ///
@@ -191,7 +191,7 @@ impl<T: Transaction + Send + Sync> TreeMerge<'_, '_, '_, T> {
         let theirs_body = blob(&*self.txn, theirs.0).await?;
         if [&base_body, &ours_body, &theirs_body]
             .iter()
-            .any(|body| diff::is_binary(body))
+            .any(|body| diff::is_binary(body) || diff::has_too_many_lines(body))
         {
             return Ok(None);
         }
